@@ -252,3 +252,287 @@ fn files_from_medrs_0_2_and_other_formats_are_named_in_errors() {
     let err = crate::nifti::load(&path).unwrap_err().to_string();
     assert!(err.contains("not a .jvol file"), "{err}");
 }
+
+/// Deterministic test volume: zero background, smooth anatomy-like signal,
+/// and hash noise.
+fn fixture_value(i: usize, shape: [usize; 3]) -> f32 {
+    let (x, y, z) = (
+        i % shape[0],
+        (i / shape[0]) % shape[1],
+        i / (shape[0] * shape[1]),
+    );
+    if x < 4 || y < 3 || z < 2 {
+        return 0.0;
+    }
+    let h = (i as u32).wrapping_mul(2_654_435_761) >> 20;
+    300.0
+        + 150.0 * ((x as f32) * 0.31).sin() * ((y as f32) * 0.23).cos()
+        + 9.0 * z as f32
+        + (h % 64) as f32 * 0.5
+}
+
+fn bytes_crc(bytes: &[u8]) -> u32 {
+    let mut c = libdeflater::Crc::new();
+    c.update(bytes);
+    c.sum()
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+const V1_SHAPE: [usize; 3] = [37, 28, 21];
+
+/// Files written by the version-1 encoder (medrs 0.3.0) must keep decoding to
+/// exactly the same voxels. The fixtures were written by that encoder from
+/// `fixture_value`: a lossy file at quality 70 and a lossless two-volume
+/// `i16` file, both with 16-voxel chunks.
+#[test]
+fn version_1_files_decode_bit_exactly() {
+    for (name, crc) in [
+        ("v1_lossy_q70.jvol", V1_LOSSY_CRC),
+        ("v1_lossless_i16.jvol", V1_LOSSLESS_CRC),
+    ] {
+        let reader = Reader::open(fixture(name)).unwrap();
+        assert_eq!(reader.format_version(), 1);
+        assert_eq!(reader.quality(), None);
+        reader.verify().unwrap();
+        let img = reader.image().unwrap();
+        assert_eq!(bytes_crc(&raw_bytes(&img)), crc, "{name}");
+        // A crop is the same voxels as the slice of the whole decode.
+        let crop = reader.region([5, 9, 3], [20, 11, 13]).unwrap();
+        let whole = crate::transforms::crop(&img, [5, 9, 3], [20, 11, 13]).unwrap();
+        assert_eq!(raw_bytes(&crop), raw_bytes(&whole), "{name} crop");
+    }
+}
+
+const V1_LOSSY_CRC: u32 = 0x2861_dfdb;
+const V1_LOSSLESS_CRC: u32 = 0x8b95_addd;
+
+fn fixture_image() -> NiftiImage {
+    image(&V1_SHAPE, |i| fixture_value(i, V1_SHAPE))
+}
+
+fn psnr(a: &NiftiImage, b: &NiftiImage, range: f32) -> f32 {
+    let (a, b) = (a.to_f32().unwrap(), b.to_f32().unwrap());
+    let mse = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).powi(2))
+        .sum::<f32>()
+        / a.len() as f32;
+    20.0 * (range / mse.sqrt()).log10()
+}
+
+/// The version-2 encoding of a fixed image is pinned byte for byte: a change
+/// to the transform, quantizer, context model, or range coder changes what
+/// existing files decode to and must come with a new format version, not a
+/// silent edit. Set `MEDRS_PRINT_V2_CRC=1` to print the values.
+#[test]
+fn version_2_encoding_is_stable() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v2.jvol");
+    let options = JvolOptions::lossy(70)
+        .unwrap()
+        .with_chunk_shape([16; 3])
+        .unwrap();
+    save(&fixture_image(), &path, &options).unwrap();
+    let mut file = std::fs::read(&path).unwrap();
+    // The encoder version is recorded in the file and changes with releases.
+    file[52..55].fill(0);
+    file[36..40].fill(0);
+    let decoded = bytes_crc(&raw_bytes(&load(&path).unwrap()));
+    if std::env::var_os("MEDRS_PRINT_V2_CRC").is_some() {
+        eprintln!("file {:#010x} decoded {decoded:#010x}", bytes_crc(&file));
+    }
+    assert_eq!((bytes_crc(&file), decoded), (V2_FILE_CRC, V2_DECODED_CRC));
+}
+
+const V2_FILE_CRC: u32 = 0xcc74_14da;
+const V2_DECODED_CRC: u32 = 0x361d_24c1;
+
+#[test]
+fn version_2_files_record_how_they_were_written() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("meta.jvol");
+    let img = fixture_image();
+    let options = JvolOptions::lossy(80)
+        .unwrap()
+        .with_mask(MaskPolicy::Minimum);
+    save(&img, &path, &options).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    assert_eq!(reader.format_version(), 2);
+    assert_eq!(reader.quality(), Some(80));
+    assert_eq!(reader.mask_policy(), Some(MaskPolicy::Minimum));
+    // AFFINE has voxels of 0.9 x 1.1 x 2.5 mm: z joins one level late.
+    assert_eq!(reader.start_levels(), Some([0, 0, 1]));
+    let (lo, hi) = reader.intensity_range().unwrap();
+    assert!(lo == 0.0 && hi > 500.0 && hi < 700.0, "{lo} {hi}");
+    let step = reader.step().unwrap();
+    assert!((step / (hi - lo) - 0.8 * 0.0025f32.powf(79.0 / 99.0)).abs() < 1e-6);
+    assert!(reader.encoder_version().is_some());
+    reader.verify().unwrap();
+
+    let by_step = JvolOptions::lossy_with_step(step)
+        .unwrap()
+        .with_anisotropy(Anisotropy::StartLevels([0, 255, 2]));
+    save(&img, &path, &by_step).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    assert_eq!(reader.quality(), None);
+    assert_eq!(reader.intensity_range(), None);
+    assert_eq!(reader.step(), Some(step));
+    assert_eq!(reader.start_levels(), Some([0, 255, 2]));
+    assert_eq!(reader.mask_policy(), Some(MaskPolicy::Plateau));
+    assert!(psnr(&img, &reader.image().unwrap(), 600.0) > 40.0);
+
+    save(&img, &path, &JvolOptions::lossless()).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    assert_eq!((reader.step(), reader.mask_policy()), (None, None));
+    assert!(JvolOptions::lossy_with_step(0.0).is_err());
+    assert!(JvolOptions::lossy_with_step(f32::NAN).is_err());
+}
+
+#[test]
+fn lossy_crops_equal_the_whole_decode_for_every_plan_and_mask() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("crop.jvol");
+    let img = fixture_image();
+    for anisotropy in [
+        Anisotropy::Isotropic,
+        Anisotropy::Auto,
+        Anisotropy::StartLevels([1, 0, 255]),
+    ] {
+        for mask in [MaskPolicy::None, MaskPolicy::Minimum, MaskPolicy::Plateau] {
+            let options = JvolOptions::lossy(75)
+                .unwrap()
+                .with_chunk_shape([16, 12, 8])
+                .unwrap()
+                .with_anisotropy(anisotropy)
+                .with_mask(mask);
+            save(&img, &path, &options).unwrap();
+            let reader = Reader::open(&path).unwrap();
+            let whole = reader.image().unwrap();
+            assert!(psnr(&img, &whole, 600.0) > 38.0, "{anisotropy:?} {mask:?}");
+            for (offset, shape) in [([5, 9, 3], [20, 11, 13]), ([36, 27, 20], [1, 1, 1])] {
+                let crop = reader.region(offset, shape).unwrap();
+                let expected = crate::transforms::crop(&whole, offset, shape).unwrap();
+                assert_eq!(raw_bytes(&crop), raw_bytes(&expected));
+            }
+            if mask == MaskPolicy::Minimum {
+                let (a, b) = (img.to_f32().unwrap(), whole.to_f32().unwrap());
+                assert!(a.iter().zip(b.iter()).all(|(x, y)| *x != 0.0 || *y == 0.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_few_extreme_voxels_do_not_coarsen_the_whole_image() {
+    let dir = TempDir::new().unwrap();
+    let clean = fixture_image();
+    // One voxel thousands of times brighter than the rest, as a scanner
+    // artefact or a burnt-in marker would be.
+    let spiked = image(&V1_SHAPE, |i| {
+        if i == 9000 {
+            3.0e6
+        } else {
+            fixture_value(i, V1_SHAPE)
+        }
+    });
+    let path = dir.path().join("spike.jvol");
+    save(&spiked, &path, &JvolOptions::lossy(70).unwrap()).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    let (_, hi) = reader.intensity_range().unwrap();
+    assert!(hi < 700.0, "{hi}");
+    let back = reader.image().unwrap();
+    let (a, b) = (clean.to_f32().unwrap(), back.to_f32().unwrap());
+    let original = spiked.to_f32().unwrap();
+    let worst = a
+        .iter()
+        .zip(b.iter())
+        .zip(original.iter())
+        .filter(|((x, _), o)| x == o)
+        .map(|((x, y), _)| (x - y).abs())
+        .fold(0.0, f32::max);
+    assert!(worst < 40.0, "{worst}");
+}
+
+#[test]
+fn masks_and_label_maps_are_refused_by_the_lossy_codec() {
+    let dir = TempDir::new().unwrap();
+    let labels = image(&[12, 12, 12], |i| (i / 300) as u8);
+    let err = save(
+        &labels,
+        dir.path().join("labels.jvol"),
+        &JvolOptions::lossy(90).unwrap(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("label map"), "{err}");
+    // Lossless still works, and so does a lossy constant image.
+    save(
+        &labels,
+        dir.path().join("labels.jvol"),
+        &JvolOptions::lossless(),
+    )
+    .unwrap();
+    let flat = image(&[12, 12, 12], |_| 7.0f32);
+    let path = dir.path().join("flat.jvol");
+    save(&flat, &path, &JvolOptions::lossy(50).unwrap()).unwrap();
+    assert_eq!(raw_bytes(&load(&path).unwrap()), raw_bytes(&flat));
+}
+
+#[test]
+fn corrupt_lossy_files_are_detected_and_the_error_names_the_chunk() {
+    let dir = TempDir::new().unwrap();
+    let img = fixture_image();
+    let path = dir.path().join("ok.jvol");
+    let options = JvolOptions::lossy(70)
+        .unwrap()
+        .with_chunk_shape([16; 3])
+        .unwrap();
+    save(&img, &path, &options).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let bad = dir.path().join("bad.jvol");
+    // Every byte of the file is covered by a checksum: any change is an error.
+    for i in (0..good.len()).step_by(7) {
+        let mut b = good.clone();
+        b[i] ^= 0x04;
+        std::fs::write(&bad, &b).unwrap();
+        let result = Reader::open(&bad).and_then(|r| r.image());
+        assert!(result.is_err(), "undetected change at byte {i}");
+    }
+    // A flipped byte in the last chunk leaves the others readable, is
+    // reported with the file and chunk, and is found by `verify`.
+    let mut b = good.clone();
+    let last = b.len() - 3;
+    b[last] ^= 0x10;
+    std::fs::write(&bad, &b).unwrap();
+    let reader = Reader::open(&bad).unwrap();
+    reader.region([0; 3], [16; 3]).unwrap();
+    let err = reader.image().unwrap_err().to_string();
+    assert!(
+        err.contains("bad.jvol") && err.contains("chunk 11 of 12"),
+        "{err}"
+    );
+    assert!(reader.verify().is_err());
+    // Truncation and trailing data are refused on open.
+    for bytes in [
+        &good[..good.len() - 1],
+        &[&good[..], &[0u8][..]].concat()[..],
+    ] {
+        std::fs::write(&bad, bytes).unwrap();
+        assert!(Reader::open(&bad).is_err());
+    }
+    // Fields a later version might use must be zero, even in a file whose
+    // checksum is otherwise right.
+    let mut b = good.clone();
+    b[60] = 1;
+    let table_end = b.len() - reader.table.iter().map(|t| t.1).sum::<usize>();
+    let crc = super::crc(&[&b[..36], &b[40..table_end]]);
+    b[36..40].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&bad, &b).unwrap();
+    let err = Reader::open(&bad).unwrap_err().to_string();
+    assert!(err.contains("newer medrs"), "{err}");
+}

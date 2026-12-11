@@ -97,6 +97,9 @@ class NiftiImage:
         mgzip: bool = False,
         quality: int | None = None,
         chunk_shape: _Shape3 | None = None,
+        step: float | None = None,
+        mask: Literal["plateau", "minimum", "none"] | None = None,
+        anisotropy: Literal["auto", "isotropic"] | Sequence[int] | None = None,
     ) -> None: ...
     def resample(
         self, spacing: Sequence[float], interpolation: _Interpolation = "trilinear"
@@ -245,6 +248,19 @@ def load_cropped(path: _StrPath, offset: _Shape3, shape: _Shape3) -> NiftiImage:
 
     Uncompressed files read only the region, and `.jvol` files decode only
     the chunks it overlaps. Gzipped files are decompressed once and cached.
+    """
+
+def jvol_info(path: _StrPath) -> dict[str, Any]:
+    """Describe a `.jvol` file without decoding it.
+
+    Keys: `version`, `lossy`, `chunk_shape`, `step`, `quality`,
+    `intensity_range`, `mask`, `start_levels`, `encoder`. Fields that do not
+    apply, or that a version-1 file does not record, are `None`.
+    """
+
+def jvol_verify(path: _StrPath) -> None:
+    """Check a `.jvol` file against its checksums, raising `FormatError` if
+    it is corrupt.
     """
 
 def load_header(path: _StrPath) -> _Header:

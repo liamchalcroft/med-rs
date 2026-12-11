@@ -6,6 +6,48 @@ A rewrite focused on correctness, with a smaller, consistent API. The previous
 release silently produced wrong results in several common cases (listed
 under Fixes), so upgrading is strongly recommended.
 
+### `.jvol` format version 2
+
+Lossy files are now written in version 2 of the format. Version-1 files
+(written by 0.3 development builds) are still read and decode to exactly the
+same voxels; those builds cannot read version-2 files and say so.
+
+- **Smaller files at the same quality.** Quantized wavelet coefficients are
+  coded with a context-adaptive range coder instead of byte shuffling and
+  zstd, and subbands are scaled so that their quantization errors weigh
+  equally. At the same quantization step, files are 15 to 25% smaller on
+  typical brain MRI (5% on a very noisy volume) with the same PSNR to within
+  0.5 dB.
+- **Thick-slice acquisitions.** An axis whose voxels are much thicker than
+  the others is held out of the fine levels of the transform
+  (`anisotropy="auto"`, the default, from the voxel spacing). On 5 mm-slice
+  FLAIR this alone saves a further 16 to 18%.
+- **Background mask.** `mask="plateau"` (the default) restores solid
+  background regions exactly but no longer records isolated minimum-valued
+  voxels scattered through noise, which could take a fifth of a file.
+  `mask="minimum"` keeps the version-1 behaviour and `mask="none"` stores no
+  mask.
+- **Every byte is checksummed.** Each chunk has a CRC in the chunk table, so
+  a region read verifies exactly the chunks it decodes, corruption in a chunk
+  header is no longer silent, trailing data is refused, and errors name the
+  file and the chunk. `medrs.jvol_verify(path)` and `medrs verify` check a
+  file without decoding it.
+- **Files record how they were written**: quality, the intensity range it
+  refers to, mask policy, per-axis transform start levels, and the medrs
+  version. `medrs.jvol_info(path)` returns them.
+- `save(..., step=...)` quantizes with an explicit step in intensity units.
+- Files are flushed to disk before they are renamed into place.
+
+### `.jvol` fixes
+
+- A few extreme voxels (a scanner artefact, a burnt-in marker) made the lossy
+  codec measure quality against the full intensity range instead of the
+  0.1st to 99.9th percentile range, so one voxel thousands of times brighter
+  than the rest silently reduced a volume to noise-level accuracy. The
+  percentiles are now exact.
+- Saving a mask or label map with `quality=` blurred it without warning. It
+  is now an error that says to use the lossless codec.
+
 ### Breaking changes and migration
 
 | 0.2 | 0.3 |

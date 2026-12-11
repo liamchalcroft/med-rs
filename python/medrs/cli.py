@@ -71,6 +71,18 @@ def _convert(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _verify(args: argparse.Namespace) -> int:
+    failed = 0
+    for path in args.paths:
+        try:
+            medrs.jvol_verify(path)
+            print(f"{path}: ok")
+        except (OSError, ValueError) as e:  # report every bad file, keep checking the rest
+            failed += 1
+            print(f"error: {e}", file=sys.stderr)
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="medrs", description=__doc__)
     parser.add_argument("--version", action="version", version=f"medrs {medrs.__version__}")
@@ -79,6 +91,15 @@ def main(argv: list[str] | None = None) -> int:
     info = commands.add_parser("info", help="print image headers")
     info.add_argument("paths", nargs="+", type=Path)
     info.set_defaults(run=_info)
+
+    verify = commands.add_parser(
+        "verify",
+        help="check .jvol files against their checksums",
+        description="Check .jvol files against their checksums without decoding them "
+        "(version-1 files are decoded). Exits 1 if any file is corrupt.",
+    )
+    verify.add_argument("paths", nargs="+", type=Path)
+    verify.set_defaults(run=_verify)
 
     convert = commands.add_parser(
         "convert",

@@ -23,3 +23,19 @@ def test_info_and_convert(tmp_path, capsys):
 
     assert main(["convert", str(src), "--to", "nii.gz"]) == 1
     assert "overwrite" in capsys.readouterr().err
+
+
+def test_verify_reports_corrupt_jvol_files(tmp_path, capsys):
+    good, bad = tmp_path / "good.jvol", tmp_path / "bad.jvol"
+    medrs.NiftiImage(ramp((20, 20, 20), np.float32), OBLIQUE).save(good, quality=70)
+    data = bytearray(good.read_bytes())
+    data[-2] ^= 0x40
+    bad.write_bytes(bytes(data))
+
+    assert main(["verify", str(good)]) == 0
+    assert "good.jvol: ok" in capsys.readouterr().out
+    assert main(["verify", str(good), str(bad)]) == 1
+    captured = capsys.readouterr()
+    assert "good.jvol: ok" in captured.out
+    assert "bad.jvol" in captured.err
+    assert "checksum" in captured.err
