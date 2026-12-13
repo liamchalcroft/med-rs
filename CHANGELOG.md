@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] (2026-12-13)
+
 A rewrite focused on correctness, with a smaller, consistent API. The previous
 release silently produced wrong results in several common cases (listed
 under Fixes), so upgrading is strongly recommended.
@@ -177,4 +179,5 @@ same voxels; those builds cannot read version-2 files and say so.
 - Dictionary transform helpers for multi-modal datasets.
 - Performance profiling utilities.
 
-[Unreleased]: https://github.com/liamchalcroft/med-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/liamchalcroft/med-rs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/liamchalcroft/med-rs/compare/v0.2.0...v0.3.0
