@@ -13,7 +13,7 @@ please include the output of `medrs info` for it.
 | `python/medrs/` | The Python package: re-exports, type stubs, `monai.py`, `cli.py` |
 | `tests/*.rs` | Rust integration and property tests (unit tests live next to the code) |
 | `tests/python/` | Python tests, mostly checked against nibabel |
-| `docs/` | The user guide. `mkdocs.yml` builds it, the README, and the changelog into medrs.readthedocs.io |
+| `docs/` | The user guide. `mkdocs.yml` builds it, the README, and the changelog into one site (`.readthedocs.yaml` configures Read the Docs) |
 | `benches/` | Criterion benchmarks |
 | `benchmarks/` | `compare.py` (the README comparison) and `jvol_chunks.py` (the guide's chunk-shape table) |
 | `examples/` | Small runnable examples (run in CI) |

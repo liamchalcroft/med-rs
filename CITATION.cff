@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+title: medrs
+abstract: "Fast medical image I/O, transforms, and training patch loading for Python and Rust."
+authors:
+  - family-names: Chalcroft
+    given-names: Liam
+    orcid: "https://orcid.org/0000-0003-3363-6454"
+repository-code: "https://github.com/liamchalcroft/med-rs"
+url: "https://github.com/liamchalcroft/med-rs"
+license:
+  - MIT
+  - Apache-2.0
+version: 0.2.0
+date-released: "2026-07-02"
+keywords:
+  - medical imaging
+  - NIfTI
+  - Rust
+  - Python
+  - deep learning

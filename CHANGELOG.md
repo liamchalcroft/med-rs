@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (2026-09-25)
+## [Unreleased]
 
 A rewrite focused on correctness, with a smaller, consistent API. The previous
 release silently produced wrong results in several common cases (listed
@@ -85,8 +85,9 @@ under Fixes), so upgrading is strongly recommended.
 
 ### Removed
 
-- The Sphinx documentation. medrs.readthedocs.io now shows the README, the
-  user guide, and this changelog, and the Rust API is on docs.rs.
+- The Sphinx documentation. The user guide is now `docs/guide.md`, built with
+  mkdocs together with the README and this changelog, and the Rust API is on
+  docs.rs.
 - The `benchmark` and `docs` workflows, and the profiling and compatibility
   helper modules.
 
@@ -133,3 +134,5 @@ under Fixes), so upgrading is strongly recommended.
 - Removed deprecated `PyTrainingDataLoader` alias; use `TrainingDataLoader`.
 - Dictionary transform helpers for multi-modal datasets.
 - Performance profiling utilities.
+
+[Unreleased]: https://github.com/liamchalcroft/med-rs/compare/v0.2.0...HEAD
