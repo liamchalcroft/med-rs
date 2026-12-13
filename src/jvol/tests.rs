@@ -517,6 +517,9 @@ fn corrupt_lossy_files_are_detected_and_the_error_names_the_chunk() {
         "{err}"
     );
     assert!(reader.verify().is_err());
+    // Windows cannot rewrite a file that is still memory-mapped.
+    let table_len = reader.table.iter().map(|t| t.1).sum::<usize>();
+    drop(reader);
     // Truncation and trailing data are refused on open.
     for bytes in [
         &good[..good.len() - 1],
@@ -529,7 +532,7 @@ fn corrupt_lossy_files_are_detected_and_the_error_names_the_chunk() {
     // checksum is otherwise right.
     let mut b = good.clone();
     b[60] = 1;
-    let table_end = b.len() - reader.table.iter().map(|t| t.1).sum::<usize>();
+    let table_end = b.len() - table_len;
     let crc = super::crc(&[&b[..36], &b[40..table_end]]);
     b[36..40].copy_from_slice(&crc.to_le_bytes());
     std::fs::write(&bad, &b).unwrap();

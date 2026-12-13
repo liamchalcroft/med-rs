@@ -16,6 +16,8 @@ __all__ = [
     "_image_from_bytes",
     "_pipeline_from_steps",
     "clear_cache",
+    "jvol_info",
+    "jvol_verify",
     "load",
     "load_cropped",
     "load_header",

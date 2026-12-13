@@ -128,7 +128,7 @@ fn set_cache_limits(max_entries: Option<usize>, max_bytes: Option<usize>) {
 /// first wavelet level that transforms it). `encoder` is the medrs version
 /// that wrote the file. Fields a version-1 file does not record are `None`.
 #[pyfunction]
-fn jvol_info<'py>(py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyDict>> {
+fn jvol_info(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>> {
     let reader = py.detach(|| medrs::jvol::Reader::open(&path)).or_raise()?;
     let d = PyDict::new(py);
     d.set_item("version", reader.format_version())?;
