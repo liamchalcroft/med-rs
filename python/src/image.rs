@@ -573,8 +573,16 @@ impl PyNiftiImage {
     /// `compression_level` (0-9) and `mgzip` apply to gzipped files: Mgzip
     /// output is still valid gzip and decompresses in parallel with medrs.
     /// `quality` (1-100) selects lossy `.jvol` compression (lossless when
-    /// omitted) and `chunk_shape` sets the `.jvol` chunk size.
-    #[pyo3(signature = (path, *, compression_level = None, mgzip = false, quality = None, chunk_shape = None))]
+    /// omitted) and `chunk_shape` sets the `.jvol` chunk size. `step` selects
+    /// lossy compression with an explicit quantization step in intensity
+    /// units instead of a quality. For lossy files, `mask` says which voxels
+    /// are restored exactly (`"plateau"`, the default: solid background
+    /// regions; `"minimum"`: every voxel at its chunk's minimum; `"none"`),
+    /// and `anisotropy` how thick-slice axes are treated (`"auto"`, the
+    /// default, from the voxel spacing; `"isotropic"`; or three integers
+    /// giving the first wavelet level that transforms each axis).
+    #[pyo3(signature = (path, *, compression_level = None, mgzip = false, quality = None, chunk_shape = None, step = None, mask = None, anisotropy = None))]
+    #[allow(clippy::too_many_arguments)]
     fn save(
         &self,
         py: Python<'_>,
@@ -583,7 +591,11 @@ impl PyNiftiImage {
         mgzip: bool,
         quality: Option<u8>,
         chunk_shape: Option<[usize; 3]>,
+        step: Option<f32>,
+        mask: Option<&str>,
+        anisotropy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        use medrs::jvol::{Anisotropy, JvolOptions, MaskPolicy};
         let is_jvol = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("jvol"));
@@ -593,20 +605,69 @@ impl PyNiftiImage {
                     "compression_level and mgzip apply to gzipped NIfTI files, not .jvol",
                 ));
             }
-            let mut options = match quality {
-                Some(q) => medrs::jvol::JvolOptions::lossy(q).or_raise()?,
-                None => medrs::jvol::JvolOptions::lossless(),
+            let mut options = match (quality, step) {
+                (Some(_), Some(_)) => {
+                    return Err(PyValueError::new_err(
+                        "pass either quality or step, not both",
+                    ))
+                }
+                (Some(q), None) => JvolOptions::lossy(q).or_raise()?,
+                (None, Some(s)) => JvolOptions::lossy_with_step(s).or_raise()?,
+                (None, None) => JvolOptions::lossless(),
             };
+            if !options.is_lossy() && (mask.is_some() || anisotropy.is_some()) {
+                return Err(PyValueError::new_err(
+                    "mask and anisotropy apply to lossy .jvol files (pass quality or step)",
+                ));
+            }
             if let Some(shape) = chunk_shape {
                 options = options.with_chunk_shape(shape).or_raise()?;
+            }
+            if let Some(mask) = mask {
+                options = options.with_mask(match mask {
+                    "none" => MaskPolicy::None,
+                    "minimum" => MaskPolicy::Minimum,
+                    "plateau" => MaskPolicy::Plateau,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "mask must be 'plateau', 'minimum', or 'none', got {other:?}"
+                        )))
+                    }
+                });
+            }
+            if let Some(anisotropy) = anisotropy {
+                options = options.with_anisotropy(
+                    if let Ok(name) = anisotropy.extract::<String>() {
+                        match name.as_str() {
+                            "auto" => Anisotropy::Auto,
+                            "isotropic" => Anisotropy::Isotropic,
+                            other => {
+                                return Err(PyValueError::new_err(format!(
+                                    "anisotropy must be 'auto', 'isotropic', or three integers, got {other:?}"
+                                )))
+                            }
+                        }
+                    } else {
+                        Anisotropy::StartLevels(anisotropy.extract::<[u8; 3]>().map_err(|_| {
+                            PyValueError::new_err(
+                                "anisotropy must be 'auto', 'isotropic', or three integers from 0 to 255",
+                            )
+                        })?)
+                    },
+                );
             }
             return py
                 .detach(|| medrs::jvol::save(&self.inner, &path, &options))
                 .or_raise();
         }
-        if quality.is_some() || chunk_shape.is_some() {
+        if quality.is_some()
+            || chunk_shape.is_some()
+            || step.is_some()
+            || mask.is_some()
+            || anisotropy.is_some()
+        {
             return Err(PyValueError::new_err(
-                "quality and chunk_shape apply to .jvol files",
+                "quality, step, chunk_shape, mask, and anisotropy apply to .jvol files",
             ));
         }
         let mut options = medrs::nifti::SaveOptions::default();

@@ -8,14 +8,20 @@
 //! | 1    | lossless, no filter: zstd frame of the element bytes                  |
 //! | 2    | lossless, byte shuffle: zstd frame                                    |
 //! | 3    | lossless, delta along x then byte shuffle: zstd frame                 |
-//! | 4    | lossy wavelet: `min: f32`, `max: f32`, `width: u8`, `coef_len: u32`,  |
-//! |      | coefficient zstd frame, then the background-mask zstd frame           |
+//! | 4    | lossy wavelet, version 1 (read only): `min: f32`, `max: f32`,         |
+//! |      | `width: u8`, `coef_len: u32`, coefficient zstd frame, then the        |
+//! |      | background-mask zstd frame                                            |
+//! | 5    | lossy wavelet, version 2: `min: f32`, `max: f32`, `flags: u8` (bit 0: |
+//! |      | an exact-voxel mask is present), then one range-coded stream holding  |
+//! |      | the mask (if present) and the quantized coefficients                  |
 //!
 //! Element bytes are little-endian in Fortran order within the chunk. The
 //! delta filter subtracts the previous element along x, treating each element
 //! as an unsigned integer of its width (wrapping), which is lossless for every
 //! datatype. Every zstd frame carries a content checksum.
 
+use super::coefcoder::{self, Models};
+use super::rangecoder::{Decoder, Encoder};
 use super::wavelet;
 use crate::error::{Error, Result};
 
@@ -24,6 +30,7 @@ const KIND_PLAIN: u8 = 1;
 const KIND_SHUFFLE: u8 = 2;
 const KIND_DELTA_SHUFFLE: u8 = 3;
 const KIND_WAVELET: u8 = 4;
+const KIND_WAVELET_V2: u8 = 5;
 
 fn corrupt(what: &str) -> Error {
     Error::InvalidFileFormat(format!("corrupt .jvol chunk: {what}"))
@@ -202,14 +209,80 @@ pub(super) fn decode_lossless(
     }
 }
 
-/// Encode a lossy chunk of finite values.
+/// Which voxels a version-2 lossy chunk restores exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mask {
+    None,
+    Minimum,
+    Plateau,
+}
+
+/// How many times the plateau mask is eroded, then dilated.
+const PLATEAU_RADIUS: usize = 2;
+
+/// Voxels of `at_min` that survive a morphological opening (erosion then
+/// dilation, `PLATEAU_RADIUS` steps of the 6-neighbourhood each): the regions
+/// of minimum-valued voxels at least `2 * PLATEAU_RADIUS + 1` voxels thick,
+/// without the minimum-valued voxels scattered through noise, which can be
+/// half of a raw scan's background and cost more to record than they are
+/// worth. Voxels outside the chunk count as minimum-valued, so a region that
+/// continues into the next chunk is kept up to the chunk face.
+fn plateau(at_min: &[bool], shape: [usize; 3]) -> Vec<bool> {
+    let strides = [1, shape[0], shape[0] * shape[1]];
+    // `out[i] = f(from[i], neighbours of i in from)`, where `f` folds with
+    // `and` (erosion) or `or` (dilation).
+    let step = |from: &[bool], erode: bool| -> Vec<bool> {
+        (0..from.len())
+            .map(|i| {
+                let mut v = from[i];
+                if v != erode {
+                    return v;
+                }
+                let pos = [i % shape[0], (i / shape[0]) % shape[1], i / strides[2]];
+                for a in 0..3 {
+                    if pos[a] > 0 {
+                        v = if erode {
+                            v && from[i - strides[a]]
+                        } else {
+                            v || from[i - strides[a]]
+                        };
+                    }
+                    if pos[a] + 1 < shape[a] {
+                        v = if erode {
+                            v && from[i + strides[a]]
+                        } else {
+                            v || from[i + strides[a]]
+                        };
+                    }
+                }
+                v
+            })
+            .collect()
+    };
+    let mut kept = at_min.to_vec();
+    for _ in 0..PLATEAU_RADIUS {
+        kept = step(&kept, true);
+        if !kept.contains(&true) {
+            return kept;
+        }
+    }
+    for _ in 0..PLATEAU_RADIUS {
+        kept = step(&kept, false);
+        for (k, &m) in kept.iter_mut().zip(at_min) {
+            *k &= m;
+        }
+    }
+    kept
+}
+
+/// Encode a version-2 lossy chunk of finite values.
 pub(super) fn encode_lossy(
     values: &[f32],
     shape: [usize; 3],
-    levels: usize,
+    plan: &wavelet::Plan,
     step: f32,
-    level: i32,
-) -> Result<Vec<u8>> {
+    mask: Mask,
+) -> Vec<u8> {
     let (min, max) = values
         .iter()
         .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
@@ -218,69 +291,55 @@ pub(super) fn encode_lossy(
     if min == max {
         let mut out = vec![KIND_CONSTANT];
         out.extend_from_slice(&min.to_le_bytes());
-        return Ok(out);
+        return out;
     }
-    let mut coef = values.to_vec();
-    wavelet::forward(&mut coef, shape, levels);
-    let inv = 1.0 / step;
-    let order = wavelet::subband_order(shape, levels);
-    let q: Vec<u32> = order
-        .iter()
-        .map(|&i| {
-            let c = coef[i as usize];
-            // Dead-zone quantization, then zigzag to unsigned.
-            let v = (c * inv).trunc() as i32;
-            ((v << 1) ^ (v >> 31)) as u32
-        })
-        .collect();
-    let peak = q.iter().copied().max().unwrap_or(0);
-    let width: usize = if peak <= 0xFF {
-        1
-    } else if peak <= 0xFFFF {
-        2
-    } else {
-        4
-    };
-    let mut packed = Vec::with_capacity(q.len() * width);
-    for v in &q {
-        packed.extend_from_slice(&v.to_le_bytes()[..width]);
-    }
-    let coef_frame = zstd_compress(&shuffle(&packed, width), level)?;
-    // Voxels at the chunk minimum (typically background) are restored exactly.
-    let mut mask = vec![0u8; values.len().div_ceil(8)];
-    for (i, &v) in values.iter().enumerate() {
-        if v == min {
-            mask[i / 8] |= 1 << (i % 8);
+    let exact: Option<Vec<bool>> = match mask {
+        Mask::None => None,
+        Mask::Minimum => Some(values.iter().map(|&v| v == min).collect()),
+        Mask::Plateau => {
+            let at_min: Vec<bool> = values.iter().map(|&v| v == min).collect();
+            Some(plateau(&at_min, shape))
         }
     }
-    let mask_frame = zstd_compress(&mask, level)?;
-
-    let mut out = Vec::with_capacity(14 + coef_frame.len() + mask_frame.len());
-    out.push(KIND_WAVELET);
+    .filter(|m| m.contains(&true));
+    let mut coef = values.to_vec();
+    wavelet::forward(&mut coef, shape, plan, &mut wavelet::Scratch::default());
+    let mut enc = Encoder::new();
+    let mut models = Models::new();
+    if let Some(exact) = &exact {
+        coefcoder::encode_mask(&mut enc, &mut models, exact, shape);
+    }
+    coefcoder::encode(
+        &mut enc,
+        &mut models,
+        &coef,
+        shape,
+        &wavelet::bands(shape, plan),
+        step,
+    );
+    let stream = enc.finish();
+    let mut out = Vec::with_capacity(10 + stream.len());
+    out.push(KIND_WAVELET_V2);
     out.extend_from_slice(&min.to_le_bytes());
     out.extend_from_slice(&max.to_le_bytes());
-    out.push(width as u8);
-    out.extend_from_slice(
-        &u32::try_from(coef_frame.len())
-            .map_err(|_| corrupt("chunk too large"))?
-            .to_le_bytes(),
-    );
-    out.extend(coef_frame);
-    out.extend(mask_frame);
-    Ok(out)
+    out.push(u8::from(exact.is_some()));
+    out.extend(stream);
+    out
 }
 
-/// Decode a lossy chunk of `shape` voxels.
+/// Decode a lossy chunk of `shape` voxels (either format version; the plan
+/// says how the block was decomposed).
 pub(super) fn decode_lossy(
     payload: &[u8],
     shape: [usize; 3],
-    levels: usize,
+    plan: &wavelet::Plan,
     step: f32,
 ) -> Result<Vec<f32>> {
     let n: usize = shape.iter().product();
     let (&kind, body) = payload
         .split_first()
         .ok_or_else(|| corrupt("empty payload"))?;
+    let f = |o: usize| f32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]);
     match kind {
         KIND_CONSTANT => {
             let bytes: [u8; 4] = body.try_into().map_err(|_| corrupt("bad constant"))?;
@@ -290,7 +349,6 @@ pub(super) fn decode_lossy(
             if body.len() < 13 {
                 return Err(corrupt("truncated header"));
             }
-            let f = |o: usize| f32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]);
             let (min, max) = (f(0), f(4));
             let width = usize::from(body[8]);
             let valid = [1, 2, 4].contains(&width) && min <= max;
@@ -304,7 +362,7 @@ pub(super) fn decode_lossy(
             }
             let packed = unshuffle(&zstd_decompress(&frames[..coef_len], n * width)?, width);
             let mask = zstd_decompress(&frames[coef_len..], n.div_ceil(8))?;
-            let order = wavelet::subband_order(shape, levels);
+            let order = wavelet::subband_order(shape, plan);
             let mut coef = vec![0f32; n];
             for (b, &i) in packed.chunks_exact(width).zip(&order) {
                 let z = read_uint(b) as u32;
@@ -314,13 +372,45 @@ pub(super) fn decode_lossy(
                     coef[i as usize] = (v as f32 + 0.5 * v.signum() as f32) * step;
                 }
             }
-            wavelet::inverse(&mut coef, shape, levels);
+            wavelet::inverse(&mut coef, shape, plan, &mut wavelet::Scratch::default());
             for (i, c) in coef.iter_mut().enumerate() {
                 *c = if mask[i / 8] >> (i % 8) & 1 == 1 {
                     min
                 } else {
                     c.clamp(min, max)
                 };
+            }
+            Ok(coef)
+        }
+        KIND_WAVELET_V2 => {
+            if body.len() < 9 {
+                return Err(corrupt("truncated header"));
+            }
+            let (min, max) = (f(0), f(4));
+            let flags = body[8];
+            if min.is_nan() || max.is_nan() || min > max || flags > 1 {
+                return Err(corrupt("bad parameters"));
+            }
+            let mut dec = Decoder::new(&body[9..]);
+            let mut models = Models::new();
+            let exact = (flags == 1).then(|| coefcoder::decode_mask(&mut dec, &mut models, shape));
+            let mut coef = vec![0f32; n];
+            let bands = wavelet::bands(shape, plan);
+            coefcoder::decode(&mut dec, &mut models, &mut coef, shape, &bands, step)
+                .filter(|()| !dec.overran())
+                .ok_or_else(|| corrupt("invalid coefficient stream"))?;
+            wavelet::inverse(&mut coef, shape, plan, &mut wavelet::Scratch::default());
+            match exact {
+                Some(exact) => {
+                    for (c, &e) in coef.iter_mut().zip(&exact) {
+                        *c = if e { min } else { c.clamp(min, max) };
+                    }
+                }
+                None => {
+                    for c in &mut coef {
+                        *c = c.clamp(min, max);
+                    }
+                }
             }
             Ok(coef)
         }
@@ -369,7 +459,8 @@ mod tests {
         }
         assert!(decode_lossless(&[], 4, 4, 1).is_err());
         assert!(decode_lossless(&[9], 4, 4, 1).is_err());
-        assert!(decode_lossy(&[4, 0, 0], [2, 2, 2], 1, 1.0).is_err());
+        assert!(decode_lossy(&[4, 0, 0], [2, 2, 2], &wavelet::Plan::v1(1), 1.0).is_err());
+        assert!(decode_lossy(&[5, 0, 0], [2, 2, 2], &wavelet::Plan::v2(1, [0; 3]), 1.0).is_err());
     }
 
     #[test]
@@ -387,8 +478,9 @@ mod tests {
             })
             .collect();
         let step = 0.5;
-        let enc = encode_lossy(&values, shape, 3, step, 3).unwrap();
-        let dec = decode_lossy(&enc, shape, 3, step).unwrap();
+        let plan = wavelet::Plan::v2(3, [0; 3]);
+        let enc = encode_lossy(&values, shape, &plan, step, Mask::Plateau);
+        let dec = decode_lossy(&enc, shape, &plan, step).unwrap();
         let rmse = (values
             .iter()
             .zip(&dec)
@@ -405,5 +497,52 @@ mod tests {
             }
         }
         assert!(enc.len() < n);
+    }
+
+    #[test]
+    fn plateau_keeps_solid_background_and_drops_isolated_minima() {
+        let shape = [12, 10, 8];
+        let n: usize = shape.iter().product();
+        let at_min: Vec<bool> = (0..n)
+            .map(|i| i % 12 < 5 || (i % 12 == 9 && (i / 12) % 10 == 4))
+            .collect();
+        let kept = plateau(&at_min, shape);
+        for (i, &k) in kept.iter().enumerate() {
+            assert_eq!(k, i % 12 < 5, "voxel {i}");
+        }
+    }
+
+    #[test]
+    fn mask_policies_trade_exact_background_for_size() {
+        let shape = [32, 32, 32];
+        let n: usize = shape.iter().product();
+        // Background of zeros with scattered noise, next to a textured region.
+        let values: Vec<f32> = (0..n)
+            .map(|i| {
+                let h = (i as u32).wrapping_mul(2_654_435_761) >> 16;
+                if i % 32 < 12 {
+                    if h % 3 == 0 {
+                        (h % 5) as f32
+                    } else {
+                        0.0
+                    }
+                } else {
+                    200.0 + (h % 50) as f32
+                }
+            })
+            .collect();
+        let plan = wavelet::Plan::v2(3, [0; 3]);
+        let sizes: Vec<usize> = [Mask::None, Mask::Plateau, Mask::Minimum]
+            .iter()
+            .map(|&m| {
+                let enc = encode_lossy(&values, shape, &plan, 2.0, m);
+                let dec = decode_lossy(&enc, shape, &plan, 2.0).unwrap();
+                if m == Mask::Minimum {
+                    assert!(values.iter().zip(&dec).all(|(a, b)| *a != 0.0 || *b == 0.0));
+                }
+                enc.len()
+            })
+            .collect();
+        assert!(sizes[0] <= sizes[1] && sizes[1] < sizes[2], "{sizes:?}");
     }
 }

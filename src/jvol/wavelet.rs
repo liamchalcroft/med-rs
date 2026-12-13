@@ -1,26 +1,111 @@
 //! CDF 9/7 wavelet transform (the irreversible JPEG 2000 wavelet) on
 //! Fortran-ordered 3D blocks, computed by lifting with whole-sample symmetric
 //! boundary extension.
+//!
+//! A [`Plan`] says how a block is decomposed: how many levels, from which
+//! level each axis takes part, and how the two halves of each 1D transform
+//! are scaled. Version-1 files transform every axis at every level; version-2
+//! files can hold an axis back (or leave it out) when its voxels are much
+//! thicker than the others, because samples that far apart are too weakly
+//! correlated for the transform to pay off at fine scales.
 
 const ALPHA: f32 = -1.586_134_3;
 const BETA: f32 = -0.052_980_12;
 const GAMMA: f32 = 0.882_911_1;
 const DELTA: f32 = 0.443_506_87;
-const K: f32 = 1.230_174_1;
+/// Version-1 scaling: the low band is multiplied by this, the high band
+/// divided by it.
+const K_V1: f32 = 1.230_174_1;
+/// Version-2 scaling. The `j`-th time an axis is transformed, its low band
+/// is multiplied by `LOW_V2[j]` and its high band divided by
+/// `HIGH_INV_V2[j]`. The values are ratios of the energies of the cascaded
+/// reconstruction filters, chosen so that a unit coefficient in any subband
+/// reconstructs to a signal of unit energy. The quantization error of every
+/// subband then weighs equally in the image, which is what makes one
+/// quantization step for the whole block the right choice. (The 9/7 wavelet
+/// is biorthogonal, not orthogonal, so no single constant achieves this.)
+const LOW_V2: [f32; DEPTHS] = [
+    1.139_764,
+    1.177_138_3,
+    1.161_528_6,
+    1.153_084_9,
+    1.150_516_7,
+    1.149_835_8,
+    1.149_662_5,
+    1.149_618_9,
+];
+const HIGH_INV_V2: [f32; DEPTHS] = [
+    1.127_043_7,
+    1.158_919_4,
+    1.144_603_5,
+    1.137_226_3,
+    1.135_024_8,
+    1.134_444_2,
+    1.134_296_7,
+    1.134_259_7,
+];
+/// Scale factors are tabulated for this many transforms of one axis; deeper
+/// ones reuse the last entry, which the values have converged to.
+const DEPTHS: usize = 8;
 
 /// An axis is decomposed further only while its low band has at least this
 /// many samples.
 const MIN_EXTENT: usize = 8;
 
-/// For each level, which axes are transformed and the block extent before
-/// that level. The same rule runs at encode and decode time.
-pub(super) fn schedule(shape: [usize; 3], levels: usize) -> Vec<([bool; 3], [usize; 3])> {
+/// How a block is decomposed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Plan {
+    /// Number of decomposition levels attempted.
+    pub levels: usize,
+    /// Axis `a` is transformed at level `l` only if `l >= start[a]`.
+    pub start: [u8; 3],
+    /// Whether subbands are scaled to unit energy (version 2) or by the
+    /// version-1 constant.
+    unit_energy: bool,
+}
+
+impl Plan {
+    /// The version-1 decomposition: every axis at every level.
+    pub(super) fn v1(levels: usize) -> Self {
+        Self {
+            levels,
+            start: [0; 3],
+            unit_energy: false,
+        }
+    }
+
+    /// For an axis transformed `depth` times before: what its low band is
+    /// multiplied by, and what its high band is divided by, going forward.
+    fn scale(&self, depth: usize) -> (f32, f32) {
+        if self.unit_energy {
+            let d = depth.min(DEPTHS - 1);
+            (LOW_V2[d], HIGH_INV_V2[d])
+        } else {
+            (K_V1, K_V1)
+        }
+    }
+
+    /// The version-2 decomposition with energy-preserving scaling.
+    pub(super) fn v2(levels: usize, start: [u8; 3]) -> Self {
+        Self {
+            levels,
+            start,
+            unit_energy: true,
+        }
+    }
+}
+
+/// For each level that transforms anything, which axes are transformed and
+/// the block extent before that level. The same rule runs at encode and
+/// decode time.
+pub(super) fn schedule(shape: [usize; 3], plan: &Plan) -> Vec<([bool; 3], [usize; 3])> {
     let mut extent = shape;
     let mut out = Vec::new();
-    for _ in 0..levels {
-        let axes = extent.map(|n| n >= MIN_EXTENT);
+    for level in 0..plan.levels {
+        let axes: [bool; 3] =
+            std::array::from_fn(|a| extent[a] >= MIN_EXTENT && level >= usize::from(plan.start[a]));
         if !axes.contains(&true) {
-            break;
+            continue;
         }
         out.push((axes, extent));
         for (e, &t) in extent.iter_mut().zip(&axes) {
@@ -32,12 +117,19 @@ pub(super) fn schedule(shape: [usize; 3], levels: usize) -> Vec<([bool; 3], [usi
     out
 }
 
-/// Coefficient indices grouped by subband: the final approximation band
-/// first, then the detail bands from the coarsest level to the finest. Within
-/// a band, indices are in Fortran order. Serializing coefficients in this
-/// order puts similar values next to each other, which compresses better.
-pub(super) fn subband_order(shape: [usize; 3], levels: usize) -> Vec<u32> {
-    let schedule = schedule(shape, levels);
+/// One subband: the half-open box `lo..hi` of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Band {
+    pub lo: [usize; 3],
+    pub hi: [usize; 3],
+    /// Whether this is the final approximation band.
+    pub approximation: bool,
+}
+
+/// The subbands of a block: the final approximation band first, then the
+/// detail bands from the coarsest level to the finest.
+pub(super) fn bands(shape: [usize; 3], plan: &Plan) -> Vec<Band> {
+    let schedule = schedule(shape, plan);
     let mut coarsest = shape;
     for (axes, extent) in &schedule {
         for a in 0..3 {
@@ -46,17 +138,11 @@ pub(super) fn subband_order(shape: [usize; 3], levels: usize) -> Vec<u32> {
             }
         }
     }
-    let mut order = Vec::with_capacity(shape.iter().product());
-    let mut push_box = |lo: [usize; 3], hi: [usize; 3]| {
-        for z in lo[2]..hi[2] {
-            for y in lo[1]..hi[1] {
-                for x in lo[0]..hi[0] {
-                    order.push((x + shape[0] * (y + shape[1] * z)) as u32);
-                }
-            }
-        }
-    };
-    push_box([0; 3], coarsest);
+    let mut out = vec![Band {
+        lo: [0; 3],
+        hi: coarsest,
+        approximation: true,
+    }];
     for (axes, extent) in schedule.iter().rev() {
         let half: [usize; 3] = std::array::from_fn(|a| {
             if axes[a] {
@@ -80,138 +166,199 @@ pub(super) fn subband_order(shape: [usize; 3], levels: usize) -> Vec<u32> {
                     half[a]
                 }
             });
-            push_box(lo, hi);
+            out.push(Band {
+                lo,
+                hi,
+                approximation: false,
+            });
+        }
+    }
+    out
+}
+
+/// Coefficient indices grouped by subband (see [`bands`]); within a band,
+/// indices are in Fortran order. Version-1 files serialize coefficients in
+/// this order.
+pub(super) fn subband_order(shape: [usize; 3], plan: &Plan) -> Vec<u32> {
+    let mut order = Vec::with_capacity(shape.iter().product());
+    for band in bands(shape, plan) {
+        for z in band.lo[2]..band.hi[2] {
+            for y in band.lo[1]..band.hi[1] {
+                for x in band.lo[0]..band.hi[0] {
+                    order.push((x + shape[0] * (y + shape[1] * z)) as u32);
+                }
+            }
         }
     }
     order
 }
 
+/// Reusable buffers for [`forward`] and [`inverse`].
+#[derive(Default)]
+pub(super) struct Scratch {
+    low: Vec<f32>,
+    high: Vec<f32>,
+}
+
 /// Forward transform of `data` (a block of `shape` in Fortran order).
-pub(super) fn forward(data: &mut [f32], shape: [usize; 3], levels: usize) {
-    let mut line = Vec::new();
-    let mut tmp = Vec::new();
-    for (axes, extent) in schedule(shape, levels) {
+pub(super) fn forward(data: &mut [f32], shape: [usize; 3], plan: &Plan, scratch: &mut Scratch) {
+    let mut depth = [0usize; 3];
+    for (axes, extent) in schedule(shape, plan) {
         for (axis, _) in axes.iter().enumerate().filter(|(_, &on)| on) {
-            for_each_line(data, shape, extent, axis, &mut line, |l| {
-                forward_line(l, &mut tmp);
-            });
+            let scale = plan.scale(depth[axis]);
+            transform_axis(data, shape, extent, axis, scale, scratch, false);
+            depth[axis] += 1;
         }
     }
 }
 
 /// Inverse of [`forward`].
-pub(super) fn inverse(data: &mut [f32], shape: [usize; 3], levels: usize) {
-    let mut line = Vec::new();
-    let mut tmp = Vec::new();
-    for (axes, extent) in schedule(shape, levels).into_iter().rev() {
+pub(super) fn inverse(data: &mut [f32], shape: [usize; 3], plan: &Plan, scratch: &mut Scratch) {
+    let schedule = schedule(shape, plan);
+    let mut depth = [0usize; 3];
+    for (axes, _) in &schedule {
+        for a in 0..3 {
+            depth[a] += usize::from(axes[a]);
+        }
+    }
+    for (axes, extent) in schedule.into_iter().rev() {
         for (axis, _) in axes.iter().enumerate().rev().filter(|(_, &on)| on) {
-            for_each_line(data, shape, extent, axis, &mut line, |l| {
-                inverse_line(l, &mut tmp);
-            });
+            depth[axis] -= 1;
+            let scale = plan.scale(depth[axis]);
+            transform_axis(data, shape, extent, axis, scale, scratch, true);
         }
     }
 }
 
-/// Apply `f` to every line along `axis` within the sub-block `extent`.
-fn for_each_line(
+/// One level of the 1D transform along `axis` over the sub-block `extent`:
+/// each line becomes `[low | high]` (or the reverse for `inverse`).
+///
+/// The samples of a line along y or z are a row of x apart, so the transform
+/// is applied to whole rows at once: the even and odd rows are copied into
+/// two contiguous buffers, each lifting step updates one buffer from the
+/// other row by row, and the result is copied back. Every sample sees exactly
+/// the arithmetic of the scalar 1D transform.
+fn transform_axis(
     data: &mut [f32],
     shape: [usize; 3],
     extent: [usize; 3],
     axis: usize,
-    line: &mut Vec<f32>,
-    mut f: impl FnMut(&mut [f32]),
+    (low, high_inv): (f32, f32),
+    scratch: &mut Scratch,
+    inverse: bool,
 ) {
-    let stride = [1, shape[0], shape[0] * shape[1]];
-    let (a, b) = match axis {
-        0 => (1, 2),
-        1 => (0, 2),
-        _ => (0, 1),
-    };
     let n = extent[axis];
-    line.resize(n, 0.0);
-    for j in 0..extent[b] {
-        for i in 0..extent[a] {
-            let base = i * stride[a] + j * stride[b];
-            if axis == 0 {
-                f(&mut data[base..base + n]);
-            } else {
-                let s = stride[axis];
-                for (k, v) in line.iter_mut().enumerate() {
-                    *v = data[base + k * s];
-                }
-                f(line);
-                for (k, v) in line.iter().enumerate() {
-                    data[base + k * s] = *v;
-                }
+    if n < 2 {
+        return;
+    }
+    let (ns, nd) = (n.div_ceil(2), n / 2);
+    // `row` contiguous samples form one unit; a line has `n` units `stride`
+    // apart; there are `outer` lines, `outer_stride` apart.
+    let (row, stride, outer, outer_stride) = match axis {
+        0 => (1, 1, extent[1] * extent[2], 0),
+        1 => (extent[0], shape[0], extent[2], shape[0] * shape[1]),
+        _ => (extent[0], shape[0] * shape[1], extent[1], shape[0]),
+    };
+    scratch.low.resize(ns * row, 0.0);
+    scratch.high.resize(nd * row, 0.0);
+    let (s, d) = (&mut scratch.low[..], &mut scratch.high[..]);
+    for line in 0..outer {
+        let base = if axis == 0 {
+            shape[0] * (line % extent[1] + shape[1] * (line / extent[1]))
+        } else {
+            line * outer_stride
+        };
+        let at = |k: usize| base + k * stride;
+        if inverse {
+            for k in 0..ns {
+                s[k * row..(k + 1) * row].copy_from_slice(&data[at(k)..at(k) + row]);
+            }
+            for k in 0..nd {
+                d[k * row..(k + 1) * row].copy_from_slice(&data[at(ns + k)..at(ns + k) + row]);
+            }
+            for v in s.iter_mut() {
+                *v /= low;
+            }
+            for v in d.iter_mut() {
+                *v *= high_inv;
+            }
+            update(s, d, row, -DELTA);
+            predict(s, d, row, -GAMMA);
+            update(s, d, row, -BETA);
+            predict(s, d, row, -ALPHA);
+            for k in 0..ns {
+                data[at(2 * k)..at(2 * k) + row].copy_from_slice(&s[k * row..(k + 1) * row]);
+            }
+            for k in 0..nd {
+                data[at(2 * k + 1)..at(2 * k + 1) + row]
+                    .copy_from_slice(&d[k * row..(k + 1) * row]);
+            }
+        } else {
+            for k in 0..ns {
+                s[k * row..(k + 1) * row].copy_from_slice(&data[at(2 * k)..at(2 * k) + row]);
+            }
+            for k in 0..nd {
+                d[k * row..(k + 1) * row]
+                    .copy_from_slice(&data[at(2 * k + 1)..at(2 * k + 1) + row]);
+            }
+            predict(s, d, row, ALPHA);
+            update(s, d, row, BETA);
+            predict(s, d, row, GAMMA);
+            update(s, d, row, DELTA);
+            for v in s.iter_mut() {
+                *v *= low;
+            }
+            for v in d.iter_mut() {
+                *v /= high_inv;
+            }
+            for k in 0..ns {
+                data[at(k)..at(k) + row].copy_from_slice(&s[k * row..(k + 1) * row]);
+            }
+            for k in 0..nd {
+                data[at(ns + k)..at(ns + k) + row].copy_from_slice(&d[k * row..(k + 1) * row]);
             }
         }
     }
 }
 
-/// One level of the 1D transform: `x` becomes `[low | high]`.
-fn forward_line(x: &mut [f32], tmp: &mut Vec<f32>) {
-    let n = x.len();
-    if n < 2 {
+/// `d[i] += c * (s[i] + s[i + 1])` over units of `row` samples, mirroring
+/// `s` at the right edge.
+fn predict(s: &[f32], d: &mut [f32], row: usize, c: f32) {
+    let last = s.len() / row - 1;
+    if row == 1 {
+        for (i, v) in d.iter_mut().enumerate() {
+            *v += c * (s[i] + s[(i + 1).min(last)]);
+        }
         return;
     }
-    let ns = n.div_ceil(2);
-    tmp.clear();
-    tmp.extend(x.iter().step_by(2));
-    tmp.extend(x.iter().skip(1).step_by(2));
-    let (s, d) = tmp.split_at_mut(ns);
-    predict(s, d, ALPHA);
-    update(s, d, BETA);
-    predict(s, d, GAMMA);
-    update(s, d, DELTA);
-    for v in s.iter_mut() {
-        *v *= K;
+    for (i, out) in d.chunks_exact_mut(row).enumerate() {
+        let a = &s[i * row..(i + 1) * row];
+        let j = (i + 1).min(last);
+        let b = &s[j * row..(j + 1) * row];
+        for ((v, &a), &b) in out.iter_mut().zip(a).zip(b) {
+            *v += c * (a + b);
+        }
     }
-    for v in d.iter_mut() {
-        *v /= K;
-    }
-    x.copy_from_slice(tmp);
 }
 
-fn inverse_line(x: &mut [f32], tmp: &mut Vec<f32>) {
-    let n = x.len();
-    if n < 2 {
+/// `s[i] += c * (d[i - 1] + d[i])` over units of `row` samples, mirroring
+/// `d` at both edges.
+fn update(s: &mut [f32], d: &[f32], row: usize, c: f32) {
+    let last = d.len() / row - 1;
+    if row == 1 {
+        for (i, v) in s.iter_mut().enumerate() {
+            *v += c * (d[i.saturating_sub(1)] + d[i.min(last)]);
+        }
         return;
     }
-    let ns = n.div_ceil(2);
-    tmp.clear();
-    tmp.extend_from_slice(x);
-    let (s, d) = tmp.split_at_mut(ns);
-    for v in s.iter_mut() {
-        *v /= K;
-    }
-    for v in d.iter_mut() {
-        *v *= K;
-    }
-    update(s, d, -DELTA);
-    predict(s, d, -GAMMA);
-    update(s, d, -BETA);
-    predict(s, d, -ALPHA);
-    for (i, v) in s.iter().enumerate() {
-        x[2 * i] = *v;
-    }
-    for (i, v) in d.iter().enumerate() {
-        x[2 * i + 1] = *v;
-    }
-}
-
-/// `d[i] += c * (s[i] + s[i + 1])`, mirroring `s` at the right edge.
-fn predict(s: &[f32], d: &mut [f32], c: f32) {
-    let last = s.len() - 1;
-    for (i, v) in d.iter_mut().enumerate() {
-        *v += c * (s[i] + s[(i + 1).min(last)]);
-    }
-}
-
-/// `s[i] += c * (d[i - 1] + d[i])`, mirroring `d` at both edges.
-fn update(s: &mut [f32], d: &[f32], c: f32) {
-    let last = d.len() - 1;
-    for (i, v) in s.iter_mut().enumerate() {
-        *v += c * (d[i.saturating_sub(1)] + d[i.min(last)]);
+    for (i, out) in s.chunks_exact_mut(row).enumerate() {
+        let j = i.saturating_sub(1);
+        let a = &d[j * row..(j + 1) * row];
+        let k = i.min(last);
+        let b = &d[k * row..(k + 1) * row];
+        for ((v, &a), &b) in out.iter_mut().zip(a).zip(b) {
+            *v += c * (a + b);
+        }
     }
 }
 
@@ -234,8 +381,23 @@ mod tests {
                 .map(|i| ((i * 7919) % 1000) as f32 * 0.37 - 100.0)
                 .collect();
             let mut data = orig.clone();
-            forward(&mut data, shape, 5);
-            inverse(&mut data, shape, 5);
+            for plan in [
+                Plan::v1(5),
+                Plan::v2(5, [0, 0, 0]),
+                Plan::v2(5, [0, 1, 9]),
+                Plan::v2(3, [2, 0, 1]),
+            ] {
+                data.copy_from_slice(&orig);
+                let mut scratch = Scratch::default();
+                forward(&mut data, shape, &plan, &mut scratch);
+                inverse(&mut data, shape, &plan, &mut scratch);
+                let err = orig
+                    .iter()
+                    .zip(&data)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(err < 1e-3, "{shape:?} {plan:?}: {err}");
+            }
             let err = orig
                 .iter()
                 .zip(&data)
@@ -254,7 +416,7 @@ mod tests {
                 (x + 2 * y + 3 * z) as f32
             })
             .collect();
-        forward(&mut data, shape, 3);
+        forward(&mut data, shape, &Plan::v1(3), &mut Scratch::default());
         let energy: f32 = data.iter().map(|v| v * v).sum();
         let low: f32 = (0..4)
             .flat_map(|z| (0..4).flat_map(move |y| (0..4).map(move |x| x + 32 * (y + 32 * z))))
@@ -272,7 +434,7 @@ mod tests {
             [3, 3, 3],
             [100, 13, 20],
         ] {
-            let mut order = subband_order(shape, 4);
+            let mut order = subband_order(shape, &Plan::v2(4, [0, 1, 2]));
             order.sort_unstable();
             let n: u32 = shape.iter().product::<usize>() as u32;
             assert_eq!(order, (0..n).collect::<Vec<_>>(), "{shape:?}");
@@ -281,9 +443,102 @@ mod tests {
 
     #[test]
     fn schedule_skips_short_axes() {
-        let s = schedule([64, 64, 1], 4);
+        let s = schedule([64, 64, 1], &Plan::v1(4));
         assert_eq!(s.len(), 4);
         assert!(s.iter().all(|(axes, _)| axes[0] && axes[1] && !axes[2]));
-        assert!(schedule([4, 4, 4], 4).is_empty());
+        assert!(schedule([4, 4, 4], &Plan::v1(4)).is_empty());
+        // A held-back axis joins at its start level; one that never starts
+        // is left untouched.
+        let s = schedule([32, 32, 32], &Plan::v2(3, [0, 0, 2]));
+        assert_eq!(
+            s.iter().map(|(axes, _)| axes[2]).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        let s = schedule([32, 32, 20], &Plan::v2(3, [0, 0, 255]));
+        assert!(s.iter().all(|(axes, extent)| !axes[2] && extent[2] == 20));
+    }
+
+    /// The scalar 1D transform that version 1 shipped with. The row-wise
+    /// implementation must reproduce it bit for bit, or existing files would
+    /// decode to different voxels.
+    fn reference_inverse_line(x: &mut [f32]) {
+        let n = x.len();
+        if n < 2 {
+            return;
+        }
+        let ns = n.div_ceil(2);
+        let mut tmp = x.to_vec();
+        let (s, d) = tmp.split_at_mut(ns);
+        for v in s.iter_mut() {
+            *v /= K_V1;
+        }
+        for v in d.iter_mut() {
+            *v *= K_V1;
+        }
+        update(s, d, 1, -DELTA);
+        predict(s, d, 1, -GAMMA);
+        update(s, d, 1, -BETA);
+        predict(s, d, 1, -ALPHA);
+        for (i, v) in s.iter().enumerate() {
+            x[2 * i] = *v;
+        }
+        for (i, v) in d.iter().enumerate() {
+            x[2 * i + 1] = *v;
+        }
+    }
+
+    #[test]
+    fn row_wise_inverse_matches_the_scalar_reference_bit_for_bit() {
+        let shape = [13, 10, 9];
+        let n: usize = shape.iter().product();
+        let coef: Vec<f32> = (0..n)
+            .map(|i| ((i * 7919) % 613) as f32 * 0.731 - 200.0)
+            .collect();
+        for axis in 0..3 {
+            let mut start = [255u8; 3];
+            start[axis] = 0;
+            let mut plan = Plan::v1(1);
+            plan.start = start;
+            let mut fast = coef.clone();
+            inverse(&mut fast, shape, &plan, &mut Scratch::default());
+            let mut slow = coef.clone();
+            let stride = [1, shape[0], shape[0] * shape[1]][axis];
+            let (a, b) = [(1, 2), (0, 2), (0, 1)][axis];
+            let strides = [1, shape[0], shape[0] * shape[1]];
+            for j in 0..shape[b] {
+                for i in 0..shape[a] {
+                    let base = i * strides[a] + j * strides[b];
+                    let mut line: Vec<f32> =
+                        (0..shape[axis]).map(|k| slow[base + k * stride]).collect();
+                    reference_inverse_line(&mut line);
+                    for (k, v) in line.iter().enumerate() {
+                        slow[base + k * stride] = *v;
+                    }
+                }
+            }
+            assert!(
+                fast.iter()
+                    .zip(&slow)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "axis {axis}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_2_scaling_preserves_energy() {
+        // A unit coefficient in any band reconstructs to a unit-energy signal.
+        let shape = [64, 64, 64];
+        for plan in [Plan::v2(3, [0; 3]), Plan::v2(3, [0, 1, 255])] {
+            for band in bands(shape, &plan) {
+                let mid: [usize; 3] =
+                    std::array::from_fn(|a| usize::midpoint(band.lo[a], band.hi[a]));
+                let mut data = vec![0f32; 64 * 64 * 64];
+                data[mid[0] + 64 * (mid[1] + 64 * mid[2])] = 1.0;
+                inverse(&mut data, shape, &plan, &mut Scratch::default());
+                let energy: f32 = data.iter().map(|v| v * v).sum();
+                assert!((energy - 1.0).abs() < 0.02, "{band:?}: {energy}");
+            }
+        }
     }
 }

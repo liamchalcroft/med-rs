@@ -238,3 +238,63 @@ def test_jvol_files_from_medrs_0_2_are_named_in_the_error(tmp_path):
     path.write_bytes(bytes([0x28, 0xB5, 0x2F, 0xFD]) + bytes(60))  # a zstd frame, as 0.2 wrote
     with pytest.raises(medrs.FormatError, match=r"written by medrs 0\.2"):
         medrs.load(path)
+
+
+def test_lossy_jvol_options_and_info(tmp_path):
+    rng = np.random.default_rng(0)
+    data = (
+        rng.normal(300, 40, (40, 36, 12)) + 200 * np.sin(np.arange(40) / 5)[:, None, None]
+    ).astype(np.float32)
+    data = np.maximum(data, 1)
+    data[:8] = 0  # a solid background slab, below every other voxel
+    thick = np.diag([0.5, 0.5, 6.0, 1.0])
+    img = medrs.NiftiImage(data, thick)
+    path = tmp_path / "a.jvol"
+
+    img.save(path, quality=80)
+    info = medrs.jvol_info(path)
+    assert info["version"] == 2
+    assert info["lossy"]
+    assert info["quality"] == 80
+    assert info["mask"] == "plateau"
+    # The 6 mm axis is 12 times coarser than the others: it joins the
+    # transform round(log2(12)) = 4 levels late, which is never.
+    assert info["start_levels"] == (0, 0, 4)
+    assert info["encoder"] == medrs.__version__.split("+")[0].split("-")[0]
+    lo, hi = info["intensity_range"]
+    assert lo == 0
+    assert 400 < hi < 700
+    medrs.jvol_verify(path)
+    back = medrs.load(path).to_numpy()
+    assert np.abs(back - data).max() < 0.05 * (hi - lo)
+    np.testing.assert_array_equal(back[:6], 0)
+
+    img.save(path, step=info["step"], mask="none", anisotropy="isotropic", chunk_shape=(16, 16, 8))
+    info = medrs.jvol_info(path)
+    assert info["quality"] is None
+    assert info["intensity_range"] is None
+    assert (info["mask"], info["start_levels"]) == ("none", (0, 0, 0))
+    assert info["chunk_shape"] == (16, 16, 8)
+    img.save(path, quality=80, anisotropy=[0, 1, 255])
+    assert medrs.jvol_info(path)["start_levels"] == (0, 1, 255)
+
+    img.save(path)
+    info = medrs.jvol_info(path)
+    assert not info["lossy"]
+    assert info["step"] is None
+    assert info["mask"] is None
+
+    for kwargs, message in [
+        ({"quality": 80, "step": 1.0}, "either quality or step"),
+        ({"mask": "plateau"}, "lossy"),
+        ({"quality": 80, "mask": "some"}, "mask must be"),
+        ({"quality": 80, "anisotropy": "thick"}, "anisotropy must be"),
+        ({"step": -1.0}, "positive"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            img.save(path, **kwargs)
+    with pytest.raises(ValueError, match=r"apply to \.jvol"):
+        img.save(tmp_path / "a.nii", mask="none")
+    labels = medrs.NiftiImage((data > 300).astype(np.uint8), thick)
+    with pytest.raises(ValueError, match="label map"):
+        labels.save(path, quality=90)

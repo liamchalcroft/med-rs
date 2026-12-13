@@ -119,11 +119,66 @@ fn set_cache_limits(max_entries: Option<usize>, max_bytes: Option<usize>) {
     }
 }
 
+/// Describe a `.jvol` file without decoding it.
+///
+/// Returns a dict with `version` (format version), `lossy`, `chunk_shape`,
+/// and for lossy files `step` (quantization step in intensity units),
+/// `quality` and `intensity_range` (when written by quality), `mask`
+/// (`"plateau"`, `"minimum"`, or `"none"`), and `start_levels` (per axis, the
+/// first wavelet level that transforms it). `encoder` is the medrs version
+/// that wrote the file. Fields a version-1 file does not record are `None`.
+#[pyfunction]
+fn jvol_info(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>> {
+    let reader = py.detach(|| medrs::jvol::Reader::open(&path)).or_raise()?;
+    let d = PyDict::new(py);
+    d.set_item("version", reader.format_version())?;
+    d.set_item("lossy", reader.is_lossy())?;
+    let chunk = reader.chunk_shape();
+    d.set_item("chunk_shape", (chunk[0], chunk[1], chunk[2]))?;
+    d.set_item("step", reader.step())?;
+    d.set_item("quality", reader.quality())?;
+    d.set_item("intensity_range", reader.intensity_range())?;
+    d.set_item(
+        "mask",
+        reader.mask_policy().map(|m| match m {
+            medrs::jvol::MaskPolicy::None => "none",
+            medrs::jvol::MaskPolicy::Minimum => "minimum",
+            medrs::jvol::MaskPolicy::Plateau => "plateau",
+        }),
+    )?;
+    d.set_item(
+        "start_levels",
+        reader
+            .start_levels()
+            .map(|s| (u32::from(s[0]), u32::from(s[1]), u32::from(s[2]))),
+    )?;
+    d.set_item(
+        "encoder",
+        reader
+            .encoder_version()
+            .map(|[a, b, c]| format!("{a}.{b}.{c}")),
+    )?;
+    Ok(d)
+}
+
+/// Check a `.jvol` file against its checksums; raises `FormatError` naming
+/// the file and chunk if it is corrupt.
+///
+/// Version-2 files carry a checksum per chunk, so this only reads the file.
+/// Version-1 files are checked by decoding every chunk.
+#[pyfunction]
+fn jvol_verify(py: Python<'_>, path: PathBuf) -> PyResult<()> {
+    py.detach(|| medrs::jvol::Reader::open(&path)?.verify())
+        .or_raise()
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(load_cropped, m)?)?;
     m.add_function(wrap_pyfunction!(load_header, m)?)?;
     m.add_function(wrap_pyfunction!(load_multi, m)?)?;
+    m.add_function(wrap_pyfunction!(jvol_info, m)?)?;
+    m.add_function(wrap_pyfunction!(jvol_verify, m)?)?;
     m.add_function(wrap_pyfunction!(clear_cache, m)?)?;
     m.add_function(wrap_pyfunction!(set_cache_limits, m)?)?;
     Ok(())
