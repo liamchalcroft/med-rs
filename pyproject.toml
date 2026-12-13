@@ -40,7 +40,7 @@ dev = [
 
 [project.urls]
 Repository = "https://github.com/liamchalcroft/med-rs"
-Documentation = "https://medrs.readthedocs.io/"
+Documentation = "https://github.com/liamchalcroft/med-rs/blob/main/docs/guide.md"
 Changelog = "https://github.com/liamchalcroft/med-rs/blob/main/CHANGELOG.md"
 
 [project.scripts]

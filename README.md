@@ -138,10 +138,10 @@ smaller and supports crop-first reads.
 
 ## Documentation
 
-- [User guide](https://medrs.readthedocs.io/en/stable/guide/): formats, dtype
+- [User guide](https://github.com/liamchalcroft/med-rs/blob/main/docs/guide.md): formats, dtype
   rules, transforms, pipelines, training, and performance tips
 - [Rust API](https://docs.rs/medrs), including the `.jvol` file format
-- [Changelog](https://medrs.readthedocs.io/en/stable/changelog/)
+- [Changelog](https://github.com/liamchalcroft/med-rs/blob/main/CHANGELOG.md)
 
 Research context and related libraries: [medical imaging software](https://liamchalcroft.com/software/).
 
