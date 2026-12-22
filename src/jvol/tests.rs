@@ -539,3 +539,44 @@ fn corrupt_lossy_files_are_detected_and_the_error_names_the_chunk() {
     let err = Reader::open(&bad).unwrap_err().to_string();
     assert!(err.contains("newer medrs"), "{err}");
 }
+
+/// Regions are read from the file piece by piece, whether their chunks are in
+/// the part read on opening, in one stretch, or far apart.
+#[test]
+fn regions_of_files_larger_than_the_first_read_match_the_whole() {
+    let dir = TempDir::new().unwrap();
+    let shape = [96usize, 80, 72, 2];
+    // Noise that no filter can predict, so that the file stays big (2 MB).
+    let image = image(&shape, |i| {
+        let h = (i as u32).wrapping_mul(2_654_435_761);
+        ((h ^ (h >> 13)).wrapping_mul(0x5bd1_e995) >> 16) as i16
+    });
+    // 4-voxel chunks also make the chunk table larger than the first read.
+    for (chunk, options) in [
+        ([16; 3], JvolOptions::lossless()),
+        ([4, 4, 4], JvolOptions::lossless()),
+        ([32; 3], JvolOptions::lossy(90).unwrap()),
+    ] {
+        let path = dir.path().join("big.jvol");
+        save(&image, &path, &options.with_chunk_shape(chunk).unwrap()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() as usize > 4 * HEAD);
+        let reader = Reader::open(&path).unwrap();
+        reader.verify().unwrap();
+        let whole = reader.image().unwrap().to_f32().unwrap();
+        for (offset, size) in [
+            ([0, 0, 0], [5, 5, 5]),
+            ([90, 70, 65], [6, 10, 7]),
+            ([3, 17, 1], [40, 33, 70]),
+            ([95, 79, 0], [1, 1, 72]),
+        ] {
+            let got = reader.region(offset, size).unwrap().to_f32().unwrap();
+            let want = whole.slice(s![
+                offset[0]..offset[0] + size[0],
+                offset[1]..offset[1] + size[1],
+                offset[2]..offset[2] + size[2],
+                ..
+            ]);
+            assert_eq!(got.view(), want.into_dyn(), "{chunk:?} {offset:?}");
+        }
+    }
+}

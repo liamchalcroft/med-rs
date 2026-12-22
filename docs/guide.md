@@ -83,7 +83,8 @@ to convert. Integers are rounded half to even and saturated.
 |---|---|
 | `to_numpy()` | Shares the image's memory when it can; the array is then read-only |
 | `to_numpy(copy=True)` | Always a new, writable array |
-| `to_torch(dtype=None, device=None)` | Always a new tensor. `uint16/32/64` become `int32/int64` |
+| `to_numpy(order="C")` | A new array with the last axis contiguous, for code that expects C order |
+| `to_torch(dtype=None, device=None)` | Always a new, contiguous tensor. `uint16/32/64` become `int32/int64` |
 | `to_jax(dtype=None, device=None)` | JAX array; `device` is a `jax.Device` or a name such as `"gpu:0"` |
 
 `bfloat16` works with PyTorch and JAX. NumPy has no bfloat16 type, so

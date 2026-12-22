@@ -275,6 +275,42 @@ fn plateau(at_min: &[bool], shape: [usize; 3]) -> Vec<bool> {
     kept
 }
 
+/// Reusable buffers for lossy chunks.
+#[derive(Default)]
+pub(super) struct Scratch {
+    /// The block: coefficients while decoding, then voxels.
+    block: Vec<f32>,
+    exact: Vec<bool>,
+    coder: coefcoder::Scratch,
+    wavelet: wavelet::Scratch,
+}
+
+/// Run `$name(args)` compiled for AVX2 and BMI where the CPU has them. The
+/// arithmetic is the same (fused multiply-add is never used), so files and
+/// decoded values do not depend on the CPU.
+macro_rules! dispatch {
+    ($name:ident($($arg:ident: $t:ty),* $(,)?) -> $ret:ty) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            #[allow(unsafe_code, clippy::too_many_arguments)]
+            unsafe fn wide($($arg: $t),*) -> $ret {
+                $name($($arg),*)
+            }
+            if is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("lzcnt")
+            {
+                // SAFETY: the CPU has every feature `wide` is compiled for.
+                #[allow(unsafe_code)]
+                return unsafe { wide($($arg),*) };
+            }
+        }
+        $name($($arg),*)
+    }};
+}
+
 /// Encode a version-2 lossy chunk of finite values.
 pub(super) fn encode_lossy(
     values: &[f32],
@@ -282,6 +318,26 @@ pub(super) fn encode_lossy(
     plan: &wavelet::Plan,
     step: f32,
     mask: Mask,
+    scratch: &mut Scratch,
+) -> Vec<u8> {
+    dispatch!(encode_block(
+        values: &[f32],
+        shape: [usize; 3],
+        plan: &wavelet::Plan,
+        step: f32,
+        mask: Mask,
+        scratch: &mut Scratch,
+    ) -> Vec<u8>)
+}
+
+#[inline(always)]
+fn encode_block(
+    values: &[f32],
+    shape: [usize; 3],
+    plan: &wavelet::Plan,
+    step: f32,
+    mask: Mask,
+    scratch: &mut Scratch,
 ) -> Vec<u8> {
     let (min, max) = values
         .iter()
@@ -302,8 +358,10 @@ pub(super) fn encode_lossy(
         }
     }
     .filter(|m| m.contains(&true));
-    let mut coef = values.to_vec();
-    wavelet::forward(&mut coef, shape, plan, &mut wavelet::Scratch::default());
+    let coef = &mut scratch.block;
+    coef.clear();
+    coef.extend_from_slice(values);
+    wavelet::forward(coef, shape, plan, &mut scratch.wavelet);
     let mut enc = Encoder::new();
     let mut models = Models::new();
     if let Some(exact) = &exact {
@@ -312,10 +370,11 @@ pub(super) fn encode_lossy(
     coefcoder::encode(
         &mut enc,
         &mut models,
-        &coef,
+        coef,
         shape,
         &wavelet::bands(shape, plan),
         step,
+        &mut scratch.coder,
     );
     let stream = enc.finish();
     let mut out = Vec::with_capacity(10 + stream.len());
@@ -327,14 +386,85 @@ pub(super) fn encode_lossy(
     out
 }
 
+/// Decode the range-coded stream of a version-2 chunk into `scratch.block`.
+/// `None` if it is not a valid encoding.
+#[inline(always)]
+fn decode_block(
+    stream: &[u8],
+    masked: bool,
+    (min, max): (f32, f32),
+    shape: [usize; 3],
+    plan: &wavelet::Plan,
+    step: f32,
+    scratch: &mut Scratch,
+) -> Option<()> {
+    let Scratch {
+        block,
+        exact,
+        coder,
+        wavelet,
+    } = scratch;
+    let mut dec = Decoder::new(stream);
+    let mut models = Models::new();
+    if masked {
+        coefcoder::decode_mask(&mut dec, &mut models, shape, exact);
+    }
+    block.clear();
+    block.resize(shape.iter().product(), 0.0);
+    let bands = wavelet::bands(shape, plan);
+    coefcoder::decode(&mut dec, &mut models, block, shape, &bands, step, coder)?;
+    if dec.overran() {
+        return None;
+    }
+    wavelet::inverse(block, shape, plan, wavelet);
+    if masked {
+        for (v, &e) in block.iter_mut().zip(&*exact) {
+            let clamped = v.clamp(min, max);
+            *v = if e { min } else { clamped };
+        }
+    } else {
+        for v in block {
+            *v = v.clamp(min, max);
+        }
+    }
+    Some(())
+}
+
+fn decode_block_dispatched(
+    stream: &[u8],
+    masked: bool,
+    range: (f32, f32),
+    shape: [usize; 3],
+    plan: &wavelet::Plan,
+    step: f32,
+    scratch: &mut Scratch,
+) -> Option<()> {
+    dispatch!(decode_block(
+        stream: &[u8],
+        masked: bool,
+        range: (f32, f32),
+        shape: [usize; 3],
+        plan: &wavelet::Plan,
+        step: f32,
+        scratch: &mut Scratch,
+    ) -> Option<()>)
+}
+
+/// A decoded lossy chunk.
+pub(super) enum Decoded<'a> {
+    Constant(f32),
+    Values(&'a [f32]),
+}
+
 /// Decode a lossy chunk of `shape` voxels (either format version; the plan
 /// says how the block was decomposed).
-pub(super) fn decode_lossy(
+pub(super) fn decode_lossy<'a>(
     payload: &[u8],
     shape: [usize; 3],
     plan: &wavelet::Plan,
     step: f32,
-) -> Result<Vec<f32>> {
+    scratch: &'a mut Scratch,
+) -> Result<Decoded<'a>> {
     let n: usize = shape.iter().product();
     let (&kind, body) = payload
         .split_first()
@@ -343,7 +473,7 @@ pub(super) fn decode_lossy(
     match kind {
         KIND_CONSTANT => {
             let bytes: [u8; 4] = body.try_into().map_err(|_| corrupt("bad constant"))?;
-            Ok(vec![f32::from_le_bytes(bytes); n])
+            Ok(Decoded::Constant(f32::from_le_bytes(bytes)))
         }
         KIND_WAVELET => {
             if body.len() < 13 {
@@ -363,7 +493,9 @@ pub(super) fn decode_lossy(
             let packed = unshuffle(&zstd_decompress(&frames[..coef_len], n * width)?, width);
             let mask = zstd_decompress(&frames[coef_len..], n.div_ceil(8))?;
             let order = wavelet::subband_order(shape, plan);
-            let mut coef = vec![0f32; n];
+            let coef = &mut scratch.block;
+            coef.clear();
+            coef.resize(n, 0.0);
             for (b, &i) in packed.chunks_exact(width).zip(&order) {
                 let z = read_uint(b) as u32;
                 let v = ((z >> 1) as i32) ^ -((z & 1) as i32);
@@ -372,7 +504,7 @@ pub(super) fn decode_lossy(
                     coef[i as usize] = (v as f32 + 0.5 * v.signum() as f32) * step;
                 }
             }
-            wavelet::inverse(&mut coef, shape, plan, &mut wavelet::Scratch::default());
+            wavelet::inverse(coef, shape, plan, &mut scratch.wavelet);
             for (i, c) in coef.iter_mut().enumerate() {
                 *c = if mask[i / 8] >> (i % 8) & 1 == 1 {
                     min
@@ -380,7 +512,7 @@ pub(super) fn decode_lossy(
                     c.clamp(min, max)
                 };
             }
-            Ok(coef)
+            Ok(Decoded::Values(coef))
         }
         KIND_WAVELET_V2 => {
             if body.len() < 9 {
@@ -391,28 +523,17 @@ pub(super) fn decode_lossy(
             if min.is_nan() || max.is_nan() || min > max || flags > 1 {
                 return Err(corrupt("bad parameters"));
             }
-            let mut dec = Decoder::new(&body[9..]);
-            let mut models = Models::new();
-            let exact = (flags == 1).then(|| coefcoder::decode_mask(&mut dec, &mut models, shape));
-            let mut coef = vec![0f32; n];
-            let bands = wavelet::bands(shape, plan);
-            coefcoder::decode(&mut dec, &mut models, &mut coef, shape, &bands, step)
-                .filter(|()| !dec.overran())
-                .ok_or_else(|| corrupt("invalid coefficient stream"))?;
-            wavelet::inverse(&mut coef, shape, plan, &mut wavelet::Scratch::default());
-            match exact {
-                Some(exact) => {
-                    for (c, &e) in coef.iter_mut().zip(&exact) {
-                        *c = if e { min } else { c.clamp(min, max) };
-                    }
-                }
-                None => {
-                    for c in &mut coef {
-                        *c = c.clamp(min, max);
-                    }
-                }
-            }
-            Ok(coef)
+            decode_block_dispatched(
+                &body[9..],
+                flags == 1,
+                (min, max),
+                shape,
+                plan,
+                step,
+                scratch,
+            )
+            .ok_or_else(|| corrupt("invalid coefficient stream"))?;
+            Ok(Decoded::Values(&scratch.block))
         }
         _ => Err(corrupt(&format!("unknown lossy kind {kind}"))),
     }
@@ -421,6 +542,51 @@ pub(super) fn decode_lossy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decoded(payload: &[u8], shape: [usize; 3], plan: &wavelet::Plan, step: f32) -> Vec<f32> {
+        match decode_lossy(payload, shape, plan, step, &mut Scratch::default()).unwrap() {
+            Decoded::Constant(v) => vec![v; shape.iter().product()],
+            Decoded::Values(v) => v.to_vec(),
+        }
+    }
+
+    /// Files must not depend on which instructions the CPU has.
+    #[test]
+    fn portable_and_dispatched_paths_agree_exactly() {
+        for (shape, start) in [
+            ([32, 32, 32], [0; 3]),
+            ([32, 27, 9], [0, 0, 2]),
+            ([5, 1, 3], [0; 3]),
+        ] {
+            let n: usize = shape.iter().product();
+            let values: Vec<f32> = (0..n)
+                .map(|i| {
+                    let h = (i as u32).wrapping_mul(2_654_435_761) >> 20;
+                    if i % shape[0] < shape[0] / 3 {
+                        0.0
+                    } else {
+                        h as f32 * 0.37 + (i % 91) as f32
+                    }
+                })
+                .collect();
+            let plan = wavelet::Plan::v2(3, start);
+            // One scratch for everything: leftovers must not matter either.
+            let mut scratch = Scratch::default();
+            for step in [0.3, 40.0] {
+                let a = encode_lossy(&values, shape, &plan, step, Mask::Plateau, &mut scratch);
+                let b = encode_block(&values, shape, &plan, step, Mask::Plateau, &mut scratch);
+                assert_eq!(a, b);
+                let wide = decoded(&a, shape, &plan, step);
+                let f = |o: usize| f32::from_le_bytes([a[o], a[o + 1], a[o + 2], a[o + 3]]);
+                let range = (f(1), f(5));
+                decode_block(&a[10..], a[9] == 1, range, shape, &plan, step, &mut scratch).unwrap();
+                assert!(wide
+                    .iter()
+                    .zip(&scratch.block)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
 
     #[test]
     fn lossless_roundtrip_every_width_and_filter() {
@@ -459,8 +625,16 @@ mod tests {
         }
         assert!(decode_lossless(&[], 4, 4, 1).is_err());
         assert!(decode_lossless(&[9], 4, 4, 1).is_err());
-        assert!(decode_lossy(&[4, 0, 0], [2, 2, 2], &wavelet::Plan::v1(1), 1.0).is_err());
-        assert!(decode_lossy(&[5, 0, 0], [2, 2, 2], &wavelet::Plan::v2(1, [0; 3]), 1.0).is_err());
+        let scratch = &mut Scratch::default();
+        assert!(decode_lossy(&[4, 0, 0], [2, 2, 2], &wavelet::Plan::v1(1), 1.0, scratch).is_err());
+        assert!(decode_lossy(
+            &[5, 0, 0],
+            [2, 2, 2],
+            &wavelet::Plan::v2(1, [0; 3]),
+            1.0,
+            scratch
+        )
+        .is_err());
     }
 
     #[test]
@@ -479,8 +653,15 @@ mod tests {
             .collect();
         let step = 0.5;
         let plan = wavelet::Plan::v2(3, [0; 3]);
-        let enc = encode_lossy(&values, shape, &plan, step, Mask::Plateau);
-        let dec = decode_lossy(&enc, shape, &plan, step).unwrap();
+        let enc = encode_lossy(
+            &values,
+            shape,
+            &plan,
+            step,
+            Mask::Plateau,
+            &mut Scratch::default(),
+        );
+        let dec = decoded(&enc, shape, &plan, step);
         let rmse = (values
             .iter()
             .zip(&dec)
@@ -535,8 +716,8 @@ mod tests {
         let sizes: Vec<usize> = [Mask::None, Mask::Plateau, Mask::Minimum]
             .iter()
             .map(|&m| {
-                let enc = encode_lossy(&values, shape, &plan, 2.0, m);
-                let dec = decode_lossy(&enc, shape, &plan, 2.0).unwrap();
+                let enc = encode_lossy(&values, shape, &plan, 2.0, m, &mut Scratch::default());
+                let dec = decoded(&enc, shape, &plan, 2.0);
                 if m == Mask::Minimum {
                     assert!(values.iter().zip(&dec).all(|(a, b)| *a != 0.0 || *b == 0.0));
                 }

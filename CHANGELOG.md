@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## 0.3.1 (2026-12-22)
+
+### Faster
+
+Files and decoded values are bit-for-bit the same as with 0.3.0.
+
+- **Lossy `.jvol` decoding** is about 1.7 times faster per thread and 2.8
+  times faster on 24 threads (50 brain MRI volumes: 65 to 23 ms per volume).
+  Chunks are decoded straight into the output by all threads, the wavelet
+  transform is vectorised (AVX2 where the CPU has it), and the entropy
+  decoder does less work per coefficient. Peak memory is about half.
+- **Reading `.jvol` files.** Opening one now reads its first 64 KB, and a crop
+  reads only the stretches of the file it needs. Files used to be
+  memory-mapped, which on a disk with a large read-ahead fetched megabytes
+  for `load_header` alone.
+- **`to_torch` returns a contiguous tensor** (it was strided in Fortran order,
+  so the first `.contiguous()`, `stack` or `view` paid for a slow reordering),
+  and `to_numpy(order="C")` does the same for NumPy. Both reorder in parallel.
+
 ## 0.3.0 (2026-12-13)
 
 A rewrite focused on correctness, with a smaller, consistent API. The previous
@@ -179,4 +198,4 @@ same voxels; those builds cannot read version-2 files and say so.
 - Dictionary transform helpers for multi-modal datasets.
 - Performance profiling utilities.
 
-[Unreleased]: https://github.com/liamchalcroft/med-rs/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/liamchalcroft/med-rs/compare/v0.3.1...HEAD

@@ -33,21 +33,21 @@ impl Default for Bit {
 }
 
 impl Bit {
-    /// Probability of a zero, in `1..4096`.
-    #[inline]
+    /// Probability of a zero. Always in `1..4096`: the estimates stop moving
+    /// once their distance to 0 or 65535 is below `1 << shift`.
+    #[inline(always)]
     fn p0(self) -> u32 {
-        ((u32::from(self.fast) + u32::from(self.slow)) >> (17 - PROB_BITS)).clamp(1, 4095)
+        (u32::from(self.fast) + u32::from(self.slow)) >> (17 - PROB_BITS)
     }
 
-    #[inline]
+    /// Move both estimates towards `bit`, without branching on it: a zero is
+    /// a one seen from the other end of the scale (`x` becomes `65535 - x`).
+    #[inline(always)]
     fn update(&mut self, bit: bool) {
-        if bit {
-            self.fast -= self.fast >> FAST_SHIFT;
-            self.slow -= self.slow >> SLOW_SHIFT;
-        } else {
-            self.fast += ((0xFFFF - u32::from(self.fast)) >> FAST_SHIFT) as u16;
-            self.slow += ((0xFFFF - u32::from(self.slow)) >> SLOW_SHIFT) as u16;
-        }
+        let flip = u16::from(bit).wrapping_sub(1);
+        let (fast, slow) = (self.fast ^ flip, self.slow ^ flip);
+        self.fast = (fast - (fast >> FAST_SHIFT)) ^ flip;
+        self.slow = (slow - (slow >> SLOW_SHIFT)) ^ flip;
     }
 }
 
@@ -133,11 +133,19 @@ impl Encoder {
 
 /// Range decoder over a byte slice. Reading past the end yields zero bytes;
 /// callers detect truncation and corruption with the chunk checksum.
+///
+/// `window` holds the 32-bit code of the textbook coder in its upper half and
+/// the bytes that follow it in the stream below, so that renormalising is one
+/// shift and the stream is read two bytes at a time.
+#[derive(Clone)]
 pub(super) struct Decoder<'a> {
     data: &'a [u8],
     pos: usize,
     range: u32,
-    code: u32,
+    window: u64,
+    /// Valid bits in the lower half of `window`: a multiple of 8, at least 16
+    /// between calls (the most that one decision shifts out).
+    ahead: u32,
 }
 
 impl<'a> Decoder<'a> {
@@ -146,15 +154,17 @@ impl<'a> Decoder<'a> {
             data,
             pos: 1,
             range: u32::MAX,
-            code: 0,
+            window: 0,
+            ahead: 0,
         };
-        for _ in 0..4 {
-            d.code = d.code << 8 | u32::from(d.next());
+        for shift in [56, 48, 40, 32, 24, 16] {
+            d.window |= u64::from(d.next()) << shift;
         }
+        d.ahead = 16;
         d
     }
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> u8 {
         let b = self.data.get(self.pos).copied().unwrap_or(0);
         self.pos += 1;
@@ -163,41 +173,53 @@ impl<'a> Decoder<'a> {
 
     /// Whether the decoder has consumed more bytes than the stream holds.
     pub(super) fn overran(&self) -> bool {
-        self.pos > self.data.len() + 4
+        self.pos - (self.ahead / 8) as usize > self.data.len() + 4
     }
 
-    #[inline]
+    /// Shift out the leading bytes of the range that are zero.
+    #[inline(always)]
+    fn renormalise(&mut self) {
+        let shift = self.range.leading_zeros() / 8 * 8;
+        self.range <<= shift;
+        self.window <<= shift;
+        self.ahead -= shift;
+        if self.ahead < 16 {
+            let pair = match self.data.get(self.pos..self.pos + 2) {
+                Some(b) => u16::from_be_bytes([b[0], b[1]]),
+                None => u16::from(self.data.get(self.pos).copied().unwrap_or(0)) << 8,
+            };
+            self.pos += 2;
+            self.window |= u64::from(pair) << (16 - self.ahead);
+            self.ahead += 16;
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn bit(&mut self, ctx: &mut Bit) -> bool {
         let bound = (self.range >> PROB_BITS) * ctx.p0();
-        let bit = self.code >= bound;
+        let bit = self.window >= u64::from(bound) << 32;
         if bit {
-            self.code -= bound;
+            self.window -= u64::from(bound) << 32;
             self.range -= bound;
         } else {
             self.range = bound;
         }
         ctx.update(bit);
-        while self.range < TOP {
-            self.range <<= 8;
-            self.code = self.code << 8 | u32::from(self.next());
-        }
+        self.renormalise();
         bit
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn raw(&mut self, count: u32) -> u32 {
         let mut value = 0;
         for _ in 0..count {
             self.range >>= 1;
-            let bit = self.code >= self.range;
+            let bit = self.window >= u64::from(self.range) << 32;
             if bit {
-                self.code -= self.range;
+                self.window -= u64::from(self.range) << 32;
             }
             value = value << 1 | u32::from(bit);
-            while self.range < TOP {
-                self.range <<= 8;
-                self.code = self.code << 8 | u32::from(self.next());
-            }
+            self.renormalise();
         }
         value
     }
@@ -262,6 +284,17 @@ mod tests {
         let p = 0.03f64;
         let entropy = -(p * p.log2() + (1.0 - p) * (1.0 - p).log2()) * bits.len() as f64 / 8.0;
         assert!(len < entropy * 1.06, "{len} vs {entropy}");
+    }
+
+    #[test]
+    fn probabilities_stay_inside_the_coder_range() {
+        for bit in [false, true] {
+            let mut ctx = Bit::default();
+            for _ in 0..10_000 {
+                ctx.update(bit);
+                assert!((1..1 << PROB_BITS).contains(&ctx.p0()));
+            }
+        }
     }
 
     #[test]

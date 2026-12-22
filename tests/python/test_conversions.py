@@ -64,6 +64,22 @@ def test_views_are_read_only_and_copies_are_writable(tmp_path):
     assert img.to_numpy()[0, 0, 0] == 0
 
 
+@pytest.mark.parametrize("shape", [(37, 21, 50), (6, 5, 4, 3), (9, 8)])
+def test_c_order_copies_hold_the_same_values(shape):
+    data = ramp(shape, np.int16)
+    img = medrs.NiftiImage(data)
+    out = img.to_numpy(order="C")
+    assert out.flags.c_contiguous
+    assert out.flags.writeable
+    assert out.dtype == np.int16
+    np.testing.assert_array_equal(out, data)
+    scaled = img.with_header(scl_slope=0.5).to_numpy("float64", order="C")
+    assert scaled.flags.c_contiguous
+    np.testing.assert_array_equal(scaled, data * 0.5)
+    with pytest.raises(ValueError, match="order"):
+        img.to_numpy(order="K")
+
+
 def test_numpy_array_protocol():
     img = medrs.NiftiImage(ramp((3, 3, 3), np.int16))
     np.testing.assert_array_equal(np.asarray(img), ramp((3, 3, 3), np.int16))
@@ -124,10 +140,14 @@ def test_torch_conversion(tmp_path):
     medrs.NiftiImage(data).save(tmp_path / "t.nii")
     img = medrs.load(tmp_path / "t.nii")
     tensor = img.to_torch()
+    assert tensor.is_contiguous()
+    np.testing.assert_array_equal(tensor.numpy(), data)
     tensor.add_(1)  # writable, not backed by the read-only file mapping
     np.testing.assert_array_equal(img.to_numpy(), data)
     assert medrs.NiftiImage(ramp((2, 2, 2), np.uint16)).to_torch().dtype == torch.int32
-    assert img.to_torch(dtype=torch.bfloat16).dtype == torch.bfloat16
+    half = img.to_torch(dtype=torch.bfloat16)
+    assert half.dtype == torch.bfloat16
+    assert torch.equal(half, torch.from_numpy(data.copy()).to(torch.bfloat16))
     assert img.to_torch(dtype="float16").dtype == torch.float16
 
 

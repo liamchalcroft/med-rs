@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use half::{bf16, f16};
 use memmap2::Mmap;
 use ndarray::{ArrayD, ArrayViewD, IxDyn, ShapeBuilder};
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -393,6 +394,22 @@ impl NiftiImage {
         try_fortran_from_vec(&self.shape, v)
     }
 
+    /// Voxel values with scaling applied, as `T`, in row-major (C) order: the
+    /// last axis varies fastest in memory, as PyTorch expects.
+    ///
+    /// Images are stored with the first axis fastest, so this reorders them,
+    /// in parallel and in blocks that suit the cache.
+    pub fn to_row_major<T: NiftiElement>(&self) -> Result<ArrayD<T>> {
+        if self.dtype() == T::DATA_TYPE && !self.header.has_scaling() {
+            if let Elements::Slice(values) = self.elements::<T>()? {
+                return row_major(values, &self.shape);
+            }
+        }
+        // `to_scaled` keeps the file's order.
+        let (values, _) = self.to_scaled::<T>()?.into_raw_vec_and_offset();
+        row_major(&values, &self.shape)
+    }
+
     /// Voxel values with scaling applied, as `f16`.
     pub fn to_f16(&self) -> Result<ArrayD<f16>> {
         self.to_scaled::<f16>()
@@ -526,6 +543,41 @@ impl fmt::Debug for NiftiImage {
     }
 }
 
+/// Reorder `values` of an image of `shape` (first axis fastest) so that the
+/// last axis is fastest.
+fn row_major<T: NiftiElement>(values: &[T], shape: &[usize]) -> Result<ArrayD<T>> {
+    /// Voxels are moved in blocks of this many along x and z, whose rows on
+    /// both sides fit the first-level cache together.
+    const BLOCK: usize = 16;
+    let shape_error = |e: ndarray::ShapeError| Error::InvalidData(e.to_string());
+    let extent = |axis: usize| shape.get(axis).copied().unwrap_or(1);
+    let (nx, ny, nz) = (extent(0), extent(1), extent(2));
+    if values.is_empty() || nx * ny * nz != values.len() {
+        // More than three axes: rare enough for a plain copy.
+        let view = ArrayViewD::from_shape(IxDyn(shape).f(), values).map_err(shape_error)?;
+        return Ok(view.as_standard_layout().into_owned());
+    }
+    let mut out = vec![T::default(); values.len()];
+    crate::parallel::install(|| {
+        out.par_chunks_mut(BLOCK * ny * nz)
+            .enumerate()
+            .for_each(|(block, planes)| {
+                let width = planes.len() / (ny * nz);
+                for y in 0..ny {
+                    for z0 in (0..nz).step_by(BLOCK) {
+                        for z in z0..(z0 + BLOCK).min(nz) {
+                            let row = &values[block * BLOCK + nx * (y + ny * z)..][..width];
+                            for (x, &v) in row.iter().enumerate() {
+                                planes[z + nz * (y + ny * x)] = v;
+                            }
+                        }
+                    }
+                }
+            });
+    });
+    ArrayD::from_shape_vec(IxDyn(shape), out).map_err(shape_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +686,29 @@ mod tests {
         assert!(NiftiImage::from_array(ArrayD::<f32>::zeros(IxDyn(&[0, 2])), eye()).is_err());
         assert!(NiftiImage::from_array(ArrayD::<f32>::zeros(IxDyn(&[1; 8])), eye()).is_err());
         assert!(NiftiImage::from_array(ArrayD::<f32>::zeros(IxDyn(&[])), eye()).is_err());
+    }
+
+    #[test]
+    fn row_major_keeps_every_voxel_in_place() {
+        for shape in [
+            vec![37, 21, 50],
+            vec![5, 16, 17, 3],
+            vec![40, 9],
+            vec![7],
+            vec![33, 1, 18, 1],
+        ] {
+            let n: usize = shape.iter().product();
+            let values: Vec<i32> = (0..n as i32).collect();
+            let array = ArrayD::from_shape_vec(IxDyn(&shape).f(), values).unwrap();
+            let mut image = NiftiImage::from_array(array.clone(), eye()).unwrap();
+            let out = image.to_row_major::<i32>().unwrap();
+            assert!(out.is_standard_layout());
+            assert_eq!(out, array);
+            // Scaled and converted values too.
+            image.header_mut().scl_slope = 2.0;
+            let out = image.to_row_major::<f32>().unwrap();
+            assert!(out.is_standard_layout());
+            assert_eq!(out, image.to_f32().unwrap());
+        }
     }
 }

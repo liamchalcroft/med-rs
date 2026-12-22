@@ -155,31 +155,47 @@ fn default_dtype(image: &NiftiImage) -> DataType {
     }
 }
 
+/// Memory order of a new array.
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    /// First axis fastest, as images are stored.
+    Fortran,
+    /// Last axis fastest, as PyTorch and JAX work.
+    C,
+}
+
 /// Scaled values as a new NumPy array of `dtype` (no bfloat16).
 fn owned_numpy<'py>(
     py: Python<'py>,
     image: &NiftiImage,
     dtype: DataType,
+    order: Order,
 ) -> PyResult<Bound<'py, PyAny>> {
     fn convert<'py, T: NiftiElement + Element>(
         py: Python<'py>,
         image: &NiftiImage,
+        order: Order,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let array = py.detach(|| image.to_scaled::<T>()).or_raise()?;
+        let array = py
+            .detach(|| match order {
+                Order::Fortran => image.to_scaled::<T>(),
+                Order::C => image.to_row_major::<T>(),
+            })
+            .or_raise()?;
         Ok(array.into_pyarray(py).into_any())
     }
     match dtype {
-        DataType::UInt8 => convert::<u8>(py, image),
-        DataType::Int8 => convert::<i8>(py, image),
-        DataType::UInt16 => convert::<u16>(py, image),
-        DataType::Int16 => convert::<i16>(py, image),
-        DataType::UInt32 => convert::<u32>(py, image),
-        DataType::Int32 => convert::<i32>(py, image),
-        DataType::UInt64 => convert::<u64>(py, image),
-        DataType::Int64 => convert::<i64>(py, image),
-        DataType::Float16 => convert::<f16>(py, image),
-        DataType::Float32 => convert::<f32>(py, image),
-        DataType::Float64 => convert::<f64>(py, image),
+        DataType::UInt8 => convert::<u8>(py, image, order),
+        DataType::Int8 => convert::<i8>(py, image, order),
+        DataType::UInt16 => convert::<u16>(py, image, order),
+        DataType::Int16 => convert::<i16>(py, image, order),
+        DataType::UInt32 => convert::<u32>(py, image, order),
+        DataType::Int32 => convert::<i32>(py, image, order),
+        DataType::UInt64 => convert::<u64>(py, image, order),
+        DataType::Int64 => convert::<i64>(py, image, order),
+        DataType::Float16 => convert::<f16>(py, image, order),
+        DataType::Float32 => convert::<f32>(py, image, order),
+        DataType::Float64 => convert::<f64>(py, image, order),
         _ => Err(PyTypeError::new_err(format!(
             "cannot create a NumPy array of {dtype}"
         ))),
@@ -187,17 +203,20 @@ fn owned_numpy<'py>(
 }
 
 /// Scaled values as bfloat16 bit patterns in an int16 array.
-fn bf16_bits<'py>(py: Python<'py>, image: &NiftiImage) -> PyResult<Bound<'py, PyAny>> {
+fn bf16_bits<'py>(
+    py: Python<'py>,
+    image: &NiftiImage,
+    order: Order,
+) -> PyResult<Bound<'py, PyAny>> {
     let bits = py
         .detach(|| {
-            image.to_scaled::<bf16>().map(|a| {
-                let shape = a.shape().to_vec();
-                let values: Vec<i16> = a.t().iter().map(|v| v.to_bits() as i16).collect();
-                ArrayD::from_shape_vec(IxDyn(&shape).f(), values)
-            })
+            match order {
+                Order::Fortran => image.to_scaled::<bf16>(),
+                Order::C => image.to_row_major::<bf16>(),
+            }
+            .map(|a| a.mapv_into_any(|v| v.to_bits() as i16)) // keeps the memory order
         })
-        .or_raise()?
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .or_raise()?;
     Ok(bits.into_pyarray(py).into_any())
 }
 
@@ -242,6 +261,7 @@ fn to_numpy_impl<'py>(
     slf: &Bound<'py, PyNiftiImage>,
     dtype: Option<&Bound<'py, PyAny>>,
     copy: Option<bool>,
+    order: Order,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = slf.py();
     let image = &slf.get().inner;
@@ -252,7 +272,11 @@ fn to_numpy_impl<'py>(
             other => other,
         },
     };
-    if copy != Some(true) && target == image.dtype() && !image.header().has_scaling() {
+    if copy != Some(true)
+        && order == Order::Fortran
+        && target == image.dtype()
+        && !image.header().has_scaling()
+    {
         if let Some(view) = numpy_view(slf, target)? {
             return Ok(view);
         }
@@ -266,9 +290,9 @@ fn to_numpy_impl<'py>(
         let ml = py.import("ml_dtypes").map_err(|_| {
             PyTypeError::new_err("NumPy needs the ml_dtypes package for bfloat16 arrays")
         })?;
-        return bf16_bits(py, image)?.call_method1("view", (ml.getattr("bfloat16")?,));
+        return bf16_bits(py, image, order)?.call_method1("view", (ml.getattr("bfloat16")?,));
     }
-    owned_numpy(py, image, target)
+    owned_numpy(py, image, target, order)
 }
 
 /// The dtype `to_torch` uses by default: like NumPy, but unsigned types
@@ -490,13 +514,26 @@ impl PyNiftiImage {
     /// Without `dtype`, the stored type is used if values are unscaled, and
     /// float32 otherwise. When possible the array shares memory with the image
     /// and is read-only; pass `copy=True` for a writable copy.
-    #[pyo3(signature = (dtype = None, *, copy = false))]
+    ///
+    /// `order="C"` returns a new array with the last axis contiguous instead,
+    /// several times faster than `numpy.ascontiguousarray` would.
+    #[pyo3(signature = (dtype = None, *, copy = false, order = "F"))]
     fn to_numpy<'py>(
         slf: &Bound<'py, Self>,
         dtype: Option<&Bound<'py, PyAny>>,
         copy: bool,
+        order: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        to_numpy_impl(slf, dtype, Some(copy).filter(|&c| c))
+        let order = match order {
+            "F" => Order::Fortran,
+            "C" => Order::C,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "order must be 'F' or 'C', got '{other}'"
+                )))
+            }
+        };
+        to_numpy_impl(slf, dtype, Some(copy).filter(|&c| c), order)
     }
 
     #[pyo3(signature = (dtype = None, copy = None))]
@@ -505,10 +542,11 @@ impl PyNiftiImage {
         dtype: Option<&Bound<'py, PyAny>>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        to_numpy_impl(slf, dtype, copy)
+        to_numpy_impl(slf, dtype, copy, Order::Fortran)
     }
 
-    /// Values as a new PyTorch tensor (never shares memory with the image).
+    /// Values as a new, contiguous PyTorch tensor (never shares memory with
+    /// the image).
     ///
     /// Without `dtype`, the stored type is used if values are unscaled
     /// (uint16/uint32/uint64 are widened to int32/int64), and float32
@@ -526,12 +564,15 @@ impl PyNiftiImage {
             _ => torch_default(&self.inner),
         };
         let tensor = if target == DataType::BFloat16 {
-            let bits = bf16_bits(py, &self.inner)?;
+            let bits = bf16_bits(py, &self.inner, Order::C)?;
             torch
                 .call_method1("from_numpy", (bits,))?
                 .call_method1("view", (torch.getattr("bfloat16")?,))?
         } else {
-            torch.call_method1("from_numpy", (owned_numpy(py, &self.inner, target)?,))?
+            torch.call_method1(
+                "from_numpy",
+                (owned_numpy(py, &self.inner, target, Order::C)?,),
+            )?
         };
         match device {
             Some(d) if !d.is_none() => tensor.call_method1("to", (d,)),
@@ -555,9 +596,10 @@ impl PyNiftiImage {
         };
         let array = if target == DataType::BFloat16 {
             let ml = py.import("ml_dtypes")?;
-            bf16_bits(py, &self.inner)?.call_method1("view", (ml.getattr("bfloat16")?,))?
+            bf16_bits(py, &self.inner, Order::C)?
+                .call_method1("view", (ml.getattr("bfloat16")?,))?
         } else {
-            owned_numpy(py, &self.inner, target)?
+            owned_numpy(py, &self.inner, target, Order::C)?
         };
         match device {
             Some(d) if !d.is_none() => {
