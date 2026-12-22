@@ -201,6 +201,7 @@ pub(super) struct Scratch {
 }
 
 /// Forward transform of `data` (a block of `shape` in Fortran order).
+#[inline(always)]
 pub(super) fn forward(data: &mut [f32], shape: [usize; 3], plan: &Plan, scratch: &mut Scratch) {
     let mut depth = [0usize; 3];
     for (axes, extent) in schedule(shape, plan) {
@@ -213,6 +214,7 @@ pub(super) fn forward(data: &mut [f32], shape: [usize; 3], plan: &Plan, scratch:
 }
 
 /// Inverse of [`forward`].
+#[inline(always)]
 pub(super) fn inverse(data: &mut [f32], shape: [usize; 3], plan: &Plan, scratch: &mut Scratch) {
     let schedule = schedule(shape, plan);
     let mut depth = [0usize; 3];
@@ -236,8 +238,9 @@ pub(super) fn inverse(data: &mut [f32], shape: [usize; 3], plan: &Plan, scratch:
 /// The samples of a line along y or z are a row of x apart, so the transform
 /// is applied to whole rows at once: the even and odd rows are copied into
 /// two contiguous buffers, each lifting step updates one buffer from the
-/// other row by row, and the result is copied back. Every sample sees exactly
-/// the arithmetic of the scalar 1D transform.
+/// other, and the result is copied back. Every sample sees exactly the
+/// arithmetic of the scalar 1D transform.
+#[inline(always)]
 fn transform_axis(
     data: &mut [f32],
     shape: [usize; 3],
@@ -259,107 +262,135 @@ fn transform_axis(
         1 => (extent[0], shape[0], extent[2], shape[0] * shape[1]),
         _ => (extent[0], shape[0] * shape[1], extent[1], shape[0]),
     };
-    scratch.low.resize(ns * row, 0.0);
-    scratch.high.resize(nd * row, 0.0);
-    let (s, d) = (&mut scratch.low[..], &mut scratch.high[..]);
+    if scratch.low.len() < ns * row {
+        scratch.low.resize(ns * row, 0.0);
+        scratch.high.resize(ns * row, 0.0);
+    }
+    let s = &mut scratch.low[..ns * row];
+    let d = &mut scratch.high[..nd * row];
     for line in 0..outer {
         let base = if axis == 0 {
             shape[0] * (line % extent[1] + shape[1] * (line / extent[1]))
         } else {
             line * outer_stride
         };
+        if axis == 0 {
+            let line = &mut data[base..base + n];
+            if inverse {
+                scale(s, &line[..ns], |v| v / low);
+                scale(d, &line[ns..], |v| v * high_inv);
+                lift_inverse(s, d, row);
+                for (pair, (&a, &b)) in line.chunks_exact_mut(2).zip(s.iter().zip(&*d)) {
+                    pair[0] = a;
+                    pair[1] = b;
+                }
+                if ns > nd {
+                    line[n - 1] = s[ns - 1];
+                }
+            } else {
+                for (pair, (a, b)) in line.chunks_exact(2).zip(s.iter_mut().zip(d.iter_mut())) {
+                    *a = pair[0];
+                    *b = pair[1];
+                }
+                if ns > nd {
+                    s[ns - 1] = line[n - 1];
+                }
+                lift_forward(s, d, row);
+                scale(&mut line[..ns], s, |v| v * low);
+                scale(&mut line[ns..], d, |v| v / high_inv);
+            }
+            continue;
+        }
         let at = |k: usize| base + k * stride;
         if inverse {
-            for k in 0..ns {
-                s[k * row..(k + 1) * row].copy_from_slice(&data[at(k)..at(k) + row]);
+            for (k, s) in s.chunks_exact_mut(row).enumerate() {
+                scale(s, &data[at(k)..][..row], |v| v / low);
             }
-            for k in 0..nd {
-                d[k * row..(k + 1) * row].copy_from_slice(&data[at(ns + k)..at(ns + k) + row]);
+            for (k, d) in d.chunks_exact_mut(row).enumerate() {
+                scale(d, &data[at(ns + k)..][..row], |v| v * high_inv);
             }
-            for v in s.iter_mut() {
-                *v /= low;
+            lift_inverse(s, d, row);
+            for (k, s) in s.chunks_exact(row).enumerate() {
+                data[at(2 * k)..][..row].copy_from_slice(s);
             }
-            for v in d.iter_mut() {
-                *v *= high_inv;
-            }
-            update(s, d, row, -DELTA);
-            predict(s, d, row, -GAMMA);
-            update(s, d, row, -BETA);
-            predict(s, d, row, -ALPHA);
-            for k in 0..ns {
-                data[at(2 * k)..at(2 * k) + row].copy_from_slice(&s[k * row..(k + 1) * row]);
-            }
-            for k in 0..nd {
-                data[at(2 * k + 1)..at(2 * k + 1) + row]
-                    .copy_from_slice(&d[k * row..(k + 1) * row]);
+            for (k, d) in d.chunks_exact(row).enumerate() {
+                data[at(2 * k + 1)..][..row].copy_from_slice(d);
             }
         } else {
-            for k in 0..ns {
-                s[k * row..(k + 1) * row].copy_from_slice(&data[at(2 * k)..at(2 * k) + row]);
+            for (k, s) in s.chunks_exact_mut(row).enumerate() {
+                s.copy_from_slice(&data[at(2 * k)..][..row]);
             }
-            for k in 0..nd {
-                d[k * row..(k + 1) * row]
-                    .copy_from_slice(&data[at(2 * k + 1)..at(2 * k + 1) + row]);
+            for (k, d) in d.chunks_exact_mut(row).enumerate() {
+                d.copy_from_slice(&data[at(2 * k + 1)..][..row]);
             }
-            predict(s, d, row, ALPHA);
-            update(s, d, row, BETA);
-            predict(s, d, row, GAMMA);
-            update(s, d, row, DELTA);
-            for v in s.iter_mut() {
-                *v *= low;
+            lift_forward(s, d, row);
+            for (k, s) in s.chunks_exact(row).enumerate() {
+                scale(&mut data[at(k)..][..row], s, |v| v * low);
             }
-            for v in d.iter_mut() {
-                *v /= high_inv;
-            }
-            for k in 0..ns {
-                data[at(k)..at(k) + row].copy_from_slice(&s[k * row..(k + 1) * row]);
-            }
-            for k in 0..nd {
-                data[at(ns + k)..at(ns + k) + row].copy_from_slice(&d[k * row..(k + 1) * row]);
+            for (k, d) in d.chunks_exact(row).enumerate() {
+                scale(&mut data[at(ns + k)..][..row], d, |v| v / high_inv);
             }
         }
     }
 }
 
+#[inline(always)]
+fn scale(out: &mut [f32], from: &[f32], f: impl Fn(f32) -> f32) {
+    for (o, &v) in out.iter_mut().zip(from) {
+        *o = f(v);
+    }
+}
+
+#[inline(always)]
+fn lift_forward(s: &mut [f32], d: &mut [f32], row: usize) {
+    predict(s, d, row, ALPHA);
+    update(s, d, row, BETA);
+    predict(s, d, row, GAMMA);
+    update(s, d, row, DELTA);
+}
+
+#[inline(always)]
+fn lift_inverse(s: &mut [f32], d: &mut [f32], row: usize) {
+    update(s, d, row, -DELTA);
+    predict(s, d, row, -GAMMA);
+    update(s, d, row, -BETA);
+    predict(s, d, row, -ALPHA);
+}
+
+/// `out[i] += c * (a[i] + b[i])`
+#[inline(always)]
+fn add_scaled_sum(out: &mut [f32], a: &[f32], b: &[f32], c: f32) {
+    for ((v, &a), &b) in out.iter_mut().zip(a).zip(b) {
+        *v += c * (a + b);
+    }
+}
+
+// Units of `row` samples follow each other in `s` and `d`, so the sample one
+// unit along is `row` further on, and all units with two neighbours can be
+// updated in one pass whatever `row` is.
+
 /// `d[i] += c * (s[i] + s[i + 1])` over units of `row` samples, mirroring
 /// `s` at the right edge.
+#[inline(always)]
 fn predict(s: &[f32], d: &mut [f32], row: usize, c: f32) {
-    let last = s.len() / row - 1;
-    if row == 1 {
-        for (i, v) in d.iter_mut().enumerate() {
-            *v += c * (s[i] + s[(i + 1).min(last)]);
-        }
-        return;
-    }
-    for (i, out) in d.chunks_exact_mut(row).enumerate() {
-        let a = &s[i * row..(i + 1) * row];
-        let j = (i + 1).min(last);
-        let b = &s[j * row..(j + 1) * row];
-        for ((v, &a), &b) in out.iter_mut().zip(a).zip(b) {
-            *v += c * (a + b);
-        }
-    }
+    let inner = s.len() - row;
+    let (body, edge) = d.split_at_mut(inner.min(d.len()));
+    add_scaled_sum(body, s, &s[row..], c);
+    // `s` and `d` have as many units: the last of `d` has no right neighbour.
+    add_scaled_sum(edge, &s[inner..], &s[inner..], c);
 }
 
 /// `s[i] += c * (d[i - 1] + d[i])` over units of `row` samples, mirroring
 /// `d` at both edges.
+#[inline(always)]
 fn update(s: &mut [f32], d: &[f32], row: usize, c: f32) {
-    let last = d.len() / row - 1;
-    if row == 1 {
-        for (i, v) in s.iter_mut().enumerate() {
-            *v += c * (d[i.saturating_sub(1)] + d[i.min(last)]);
-        }
-        return;
-    }
-    for (i, out) in s.chunks_exact_mut(row).enumerate() {
-        let j = i.saturating_sub(1);
-        let a = &d[j * row..(j + 1) * row];
-        let k = i.min(last);
-        let b = &d[k * row..(k + 1) * row];
-        for ((v, &a), &b) in out.iter_mut().zip(a).zip(b) {
-            *v += c * (a + b);
-        }
-    }
+    let (first, rest) = s.split_at_mut(row);
+    add_scaled_sum(first, d, d, c);
+    let (body, edge) = rest.split_at_mut(d.len() - row);
+    add_scaled_sum(body, d, &d[row..], c);
+    // `s` has one unit more than `d`: its last has no right neighbour.
+    let last = &d[d.len() - row..];
+    add_scaled_sum(edge, last, last, c);
 }
 
 #[cfg(test)]

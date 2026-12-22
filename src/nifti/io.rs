@@ -120,7 +120,7 @@ fn detect_format(path: &Path) -> Format {
 
 /// Map a file read-only, or read it when it cannot be mapped.
 #[allow(unsafe_code)]
-pub(crate) fn open_bytes(path: &Path) -> Result<Buffer> {
+fn open_bytes(path: &Path) -> Result<Buffer> {
     let file = File::open(path).map_err(|e| io_error(&e, path))?;
     let len = file.metadata().map_err(|e| io_error(&e, path))?.len();
     if len == 0 {
@@ -144,7 +144,7 @@ pub(crate) fn open_bytes(path: &Path) -> Result<Buffer> {
 }
 
 /// Attach the path to an I/O error while keeping its kind.
-fn io_error(e: &std::io::Error, path: &Path) -> Error {
+pub(crate) fn io_error(e: &std::io::Error, path: &Path) -> Error {
     Error::Io(std::io::Error::new(
         e.kind(),
         format!("{}: {e}", path.display()),

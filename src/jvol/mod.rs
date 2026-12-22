@@ -72,22 +72,32 @@
 //! or by zstd content checksums (version 1), so corruption is detected, and a
 //! region read verifies exactly the chunks it decodes.
 
+// The per-voxel functions of these modules must end up inside the two copies
+// of each block routine that `codec::dispatch` makes (portable and AVX2);
+// a function left out of line would be compiled for the portable one only.
+#[allow(clippy::inline_always)]
 mod codec;
+#[allow(clippy::inline_always)]
 mod coefcoder;
+#[allow(clippy::inline_always)]
 mod rangecoder;
+#[allow(clippy::inline_always)]
 mod wavelet;
+
+use codec::Decoded;
 
 use crate::error::{Error, Result};
 use crate::nifti::element::{fortran_from_vec, ArrayData};
 use crate::nifti::header::{translation, FileLayout, NiftiHeader};
 use crate::nifti::image::Buffer;
-use crate::nifti::io::{open_bytes, spatial_region, write_atomic};
+use crate::nifti::io::{spatial_region, write_atomic};
 use crate::nifti::{DataType, NiftiImage, NiftiVersion};
 use crate::transforms::geometry::split_shape;
 use rayon::prelude::*;
-use std::io::{BufWriter, Write};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 const MAGIC: &[u8; 8] = b"\x89JVL\r\n\x1a\n";
 /// Files written by medrs 0.2 were a single zstd frame.
@@ -477,10 +487,10 @@ pub fn save<P: AsRef<Path>>(image: &NiftiImage, path: P, options: &JvolOptions) 
             let payloads = crate::parallel::install(|| {
                 (0..grid.len())
                     .into_par_iter()
-                    .map(|i| {
+                    .map_init(codec::Scratch::default, |scratch, i| {
                         let (volume, start, shape) = grid.chunk(i);
                         let block = gather(&values, grid.spatial, volume, start, shape);
-                        codec::encode_lossy(&block, shape, &plan, step, mask)
+                        codec::encode_lossy(&block, shape, &plan, step, mask, scratch)
                     })
                     .collect::<Vec<_>>()
             });
@@ -577,7 +587,11 @@ fn crc(parts: &[&[u8]]) -> u32 {
 /// overlap.
 pub struct Reader {
     path: PathBuf,
-    buf: Buffer,
+    /// The start of the file: at least everything before the payloads.
+    head: Vec<u8>,
+    /// Read for payloads beyond `head`. The handle keeps referring to the
+    /// file that was opened, even if another is renamed over it.
+    file: Mutex<File>,
     header: NiftiHeader,
     grid: Grid,
     version: u16,
@@ -603,6 +617,72 @@ impl std::fmt::Debug for Reader {
     }
 }
 
+/// How much of a file [`Reader::open`] reads at first. This holds the header
+/// and chunk table of almost any file, and the whole of a small one.
+const HEAD: usize = 64 << 10;
+/// Payloads closer together than this are read in one go: skipping over less
+/// costs a disk more than reading it.
+const READ_GAP: usize = 512 << 10;
+
+/// Read on from the end of `buf`, which holds the start of `file`, until it
+/// has `len` bytes.
+fn read_up_to(file: &mut File, buf: &mut Vec<u8>, len: usize) -> std::io::Result<()> {
+    let have = buf.len();
+    if len > have {
+        buf.resize(len, 0);
+        file.read_exact(&mut buf[have..])?;
+    }
+    Ok(())
+}
+
+/// Payload bytes of some chunks, read from a file in as few pieces as is
+/// sensible.
+struct Payloads {
+    /// File offset and contents, in file order.
+    parts: Vec<(usize, Vec<u8>)>,
+}
+
+impl Payloads {
+    fn get(&self, offset: usize, len: usize) -> &[u8] {
+        let i = self.parts.partition_point(|(start, _)| *start <= offset);
+        let (start, bytes) = &self.parts[i.saturating_sub(1)];
+        &bytes[offset - start..][..len]
+    }
+}
+
+/// The output of a decode, written by several threads at once.
+struct Output<T> {
+    start: *mut T,
+    len: usize,
+}
+
+// SAFETY: `Output` only allows writing (`T: Copy`, so nothing is dropped), and
+// callers of `slice` promise that no two results overlap.
+#[allow(unsafe_code)]
+unsafe impl<T: Copy + Send> Sync for Output<T> {}
+
+impl<T: Copy> Output<T> {
+    fn new(data: &mut [T]) -> Self {
+        Self {
+            start: data.as_mut_ptr(),
+            len: data.len(),
+        }
+    }
+
+    /// The elements `at..at + len`.
+    ///
+    /// # Safety
+    ///
+    /// The slice given to `new` must still be borrowed for this output alone,
+    /// and no two live results may overlap.
+    #[allow(unsafe_code, clippy::mut_from_ref)]
+    unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {
+        assert!(at <= self.len && len <= self.len - at);
+        // SAFETY: in bounds as just checked; exclusive by the contract above.
+        unsafe { std::slice::from_raw_parts_mut(self.start.add(at), len) }
+    }
+}
+
 fn invalid(path: &Path, what: &str) -> Error {
     Error::InvalidFileFormat(format!("{}: {what}", path.display()))
 }
@@ -612,7 +692,12 @@ impl Reader {
     #[allow(clippy::too_many_lines)]
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let buf = open_bytes(path)?;
+        let io = |e| crate::nifti::io::io_error(&e, path);
+        let mut file = File::open(path).map_err(io)?;
+        let file_len = file.metadata().map_err(io)?.len();
+        let file_len = usize::try_from(file_len).map_err(|_| invalid(path, "file is too large"))?;
+        let mut buf = vec![0; file_len.min(HEAD)];
+        file.read_exact(&mut buf).map_err(io)?;
         if buf.starts_with(&MAGIC_0_2) {
             return Err(invalid(
                 path,
@@ -627,8 +712,11 @@ impl Reader {
                 &format!("not a .jvol file (unrecognised header bytes {start:02x?})"),
             ));
         }
-        let u32_at = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-        let f32_at = |o: usize| f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let mut pre = [0u8; PREAMBLE]; // of a version-1 file, only the first 40 bytes count
+        let n = buf.len().min(PREAMBLE);
+        pre[..n].copy_from_slice(&buf[..n]);
+        let u32_at = |o: usize| u32::from_le_bytes([pre[o], pre[o + 1], pre[o + 2], pre[o + 3]]);
+        let f32_at = |o: usize| f32::from_le_bytes([pre[o], pre[o + 1], pre[o + 2], pre[o + 3]]);
         let version = u16::from_le_bytes([buf[8], buf[9]]);
         let preamble = match version {
             1 => PREAMBLE_V1,
@@ -661,8 +749,9 @@ impl Reader {
         }
         let header_end = preamble
             .checked_add(header_len)
-            .filter(|&e| e <= buf.len())
+            .filter(|&e| e <= file_len)
             .ok_or_else(|| invalid(path, "truncated header"))?;
+        read_up_to(&mut file, &mut buf, header_end).map_err(io)?;
         let (mut header, _) = NiftiHeader::parse(&buf[preamble..header_end])
             .map_err(|e| invalid(path, &format!("embedded header: {e}")))?;
         if buf[32] & 1 == 1 {
@@ -681,8 +770,9 @@ impl Reader {
             .len()
             .checked_mul(TABLE_ENTRY)
             .and_then(|t| t.checked_add(header_end))
-            .filter(|&e| e <= buf.len())
+            .filter(|&e| e <= file_len)
             .ok_or_else(|| invalid(path, "truncated chunk table"))?;
+        read_up_to(&mut file, &mut buf, table_end).map_err(io)?;
         let expected = crc(&[
             &buf[..36],
             &buf[40..preamble],
@@ -738,7 +828,7 @@ impl Reader {
                 let offset = usize::try_from(offset)
                     .ok()
                     .filter(|&o| {
-                        o >= table_end && o.checked_add(len).is_some_and(|end| end <= buf.len())
+                        o >= table_end && o.checked_add(len).is_some_and(|end| end <= file_len)
                     })
                     .ok_or_else(|| invalid(path, "chunk outside the file"))?;
                 // Version-2 payloads are back to back in chunk order.
@@ -749,7 +839,7 @@ impl Reader {
                 Ok((offset, len, v2.then_some(crc)))
             })
             .collect::<Result<Vec<_>>>()?;
-        if v2 && next != buf.len() {
+        if v2 && next != file_len {
             return Err(invalid(
                 path,
                 "file length does not match its chunk table (truncated or has trailing data)",
@@ -757,7 +847,8 @@ impl Reader {
         }
         Ok(Self {
             path: path.to_path_buf(),
-            buf,
+            head: buf,
+            file: Mutex::new(file),
             header,
             grid,
             version,
@@ -831,14 +922,26 @@ impl Reader {
     /// Version-2 files carry a CRC per chunk, so this only reads the file;
     /// version-1 files are checked by decoding every chunk.
     pub fn verify(&self) -> Result<()> {
-        crate::parallel::install(|| {
-            (0..self.table.len())
-                .into_par_iter()
-                .try_for_each(|i| match self.table[i].2 {
-                    Some(_) => self.payload(i).map(|_| ()),
-                    None => self.decode_chunk(i).map(|_| ()),
-                })
-        })
+        let all: Vec<usize> = (0..self.table.len()).collect();
+        // A piece at a time, so that memory stays small for any file.
+        for chunks in all.chunks(4096) {
+            let payloads = self.read(chunks)?;
+            crate::parallel::install(|| {
+                chunks
+                    .par_iter()
+                    .try_for_each_init(codec::Scratch::default, |scratch, &i| {
+                        let payload = self.payload(&payloads, i)?;
+                        match self.table[i].2 {
+                            Some(_) => Ok(()),
+                            None if self.lossy => {
+                                self.decode_lossy(payload, i, scratch).map(|_| ())
+                            }
+                            None => self.decode_lossless(payload, i).map(|_| ()),
+                        }
+                    })
+            })?;
+        }
+        Ok(())
     }
 
     /// Decode the whole image.
@@ -864,12 +967,7 @@ impl Reader {
                 }
             }
         }
-        let decoded = crate::parallel::install(|| {
-            wanted
-                .par_iter()
-                .map(|&i| self.decode_chunk(i).map(|b| (i, b)))
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let payloads = self.read(&wanted)?;
         let out_voxels: usize = out_spatial.iter().product();
         let mut header = self.header.clone();
         header.ndim = size.len() as u8;
@@ -879,39 +977,67 @@ impl Reader {
         }
         header.transform_voxels(&translation(offset.map(|o| o as f64)));
         if self.lossy {
-            let mut out = vec![0f32; out_voxels * self.grid.volumes];
-            for (i, block) in &decoded {
-                if let Block::F32(block) = block {
-                    self.scatter(&mut out, block, 1, *i, offset, out_spatial);
-                }
-            }
+            let mut data = vec![0f32; out_voxels * self.grid.volumes];
+            let out = Output::new(&mut data);
+            crate::parallel::install(|| {
+                wanted
+                    .par_iter()
+                    .try_for_each_init(codec::Scratch::default, |scratch, &i| {
+                        let payload = self.payload(&payloads, i)?;
+                        let decoded = self.decode_lossy(payload, i, scratch)?;
+                        // `data` starts out as (untouched) zeros.
+                        if matches!(decoded, Decoded::Constant(c) if c.to_bits() == 0) {
+                            return Ok::<_, Error>(());
+                        }
+                        self.for_each_run(i, 1, offset, out_spatial, |src, dst, len| {
+                            // SAFETY: `data` outlives this call and is not
+                            // used until it ends. Chunks tile the image, so
+                            // runs of different voxels never overlap.
+                            #[allow(unsafe_code)]
+                            let run = unsafe { out.slice(dst, len) };
+                            match decoded {
+                                Decoded::Constant(c) => run.fill(c),
+                                Decoded::Values(v) => run.copy_from_slice(&v[src..src + len]),
+                            }
+                        });
+                        Ok(())
+                    })
+            })?;
             Ok(NiftiImage::from_parts(
                 header,
-                ArrayData::F32(fortran_from_vec(&size, out)),
+                ArrayData::F32(fortran_from_vec(&size, data)),
             ))
         } else {
             let width = self.header.datatype.byte_size();
-            let mut out = vec![0u8; out_voxels * self.grid.volumes * width];
-            for (i, block) in &decoded {
-                if let Block::Bytes(block) = block {
-                    self.scatter(&mut out, block, width, *i, offset, out_spatial);
-                }
-            }
+            let mut data = vec![0u8; out_voxels * self.grid.volumes * width];
+            let out = Output::new(&mut data);
+            crate::parallel::install(|| {
+                wanted.par_iter().try_for_each(|&i| {
+                    let block = self.decode_lossless(self.payload(&payloads, i)?, i)?;
+                    self.for_each_run(i, width, offset, out_spatial, |src, dst, len| {
+                        // SAFETY: as above.
+                        #[allow(unsafe_code)]
+                        let run = unsafe { out.slice(dst, len) };
+                        run.copy_from_slice(&block[src..src + len]);
+                    });
+                    Ok::<_, Error>(())
+                })
+            })?;
             header.little_endian = true;
-            NiftiImage::from_raw(header, Buffer::Heap(Arc::new(out)), 0)
+            NiftiImage::from_raw(header, Buffer::Heap(Arc::new(data)), 0)
         }
     }
 
-    /// Copy the part of chunk `i` (`block`, `unit` elements per voxel) that
-    /// overlaps the region at `offset` into `out`.
-    fn scatter<T: Copy>(
+    /// Call `f(from, to, len)` for every run of voxels along x that chunk `i`
+    /// shares with the region at `offset`: `len` elements at `from` in the
+    /// chunk belong at `to` in the output (`unit` elements per voxel).
+    fn for_each_run(
         &self,
-        out: &mut [T],
-        block: &[T],
-        unit: usize,
         i: usize,
+        unit: usize,
         offset: [usize; 3],
         out_spatial: [usize; 3],
+        mut f: impl FnMut(usize, usize, usize),
     ) {
         let out_voxels: usize = out_spatial.iter().product();
         let (volume, start, cshape) = self.grid.chunk(i);
@@ -928,7 +1054,7 @@ impl Reader {
                 let dst = (volume * out_voxels + lo[0] - offset[0]
                     + out_spatial[0] * (y - offset[1] + out_spatial[1] * (z - offset[2])))
                     * unit;
-                out[dst..dst + run].copy_from_slice(&block[src..src + run]);
+                f(src, dst, run);
             }
         }
     }
@@ -940,10 +1066,47 @@ impl Reader {
         )
     }
 
+    /// Read the payloads of `chunks` (in increasing order) that are not in
+    /// `head`. One thread reads them front to back, which is what disks are
+    /// good at; decoding is what runs in parallel.
+    fn read(&self, chunks: &[usize]) -> Result<Payloads> {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut wanted: Vec<(usize, usize)> = chunks
+            .iter()
+            .map(|&i| (self.table[i].0, self.table[i].0 + self.table[i].1))
+            .filter(|&(_, end)| end > self.head.len())
+            .collect();
+        wanted.sort_unstable();
+        for (start, end) in wanted {
+            match ranges.last_mut() {
+                Some((_, last)) if start <= *last + READ_GAP => *last = end.max(*last),
+                _ => ranges.push((start, end)),
+            }
+        }
+        if ranges.is_empty() {
+            return Ok(Payloads { parts: Vec::new() });
+        }
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let parts = ranges
+            .into_iter()
+            .map(|(start, end)| {
+                let mut bytes = vec![0; end - start];
+                file.seek(SeekFrom::Start(start as u64))?;
+                file.read_exact(&mut bytes)?;
+                Ok((start, bytes))
+            })
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| crate::nifti::io::io_error(&e, &self.path))?;
+        Ok(Payloads { parts })
+    }
+
     /// The payload of chunk `i`, checked against its CRC (version 2).
-    fn payload(&self, i: usize) -> Result<&[u8]> {
+    fn payload<'a>(&'a self, payloads: &'a Payloads, i: usize) -> Result<&'a [u8]> {
         let (offset, len, expected) = self.table[i];
-        let payload = &self.buf[offset..offset + len];
+        let payload = match self.head.get(offset..offset + len) {
+            Some(payload) => payload,
+            None => payloads.get(offset, len),
+        };
         match expected {
             Some(expected) if crc(&[payload]) != expected => {
                 Err(self.chunk_error(i, "checksum mismatch (file is corrupt)"))
@@ -952,26 +1115,26 @@ impl Reader {
         }
     }
 
-    /// Decode chunk `i`.
-    fn decode_chunk(&self, i: usize) -> Result<Block> {
-        let payload = self.payload(i)?;
+    /// Decode chunk `i` to scaled values.
+    fn decode_lossy<'a>(
+        &self,
+        payload: &[u8],
+        i: usize,
+        scratch: &'a mut codec::Scratch,
+    ) -> Result<Decoded<'a>> {
         let (_, _, shape) = self.grid.chunk(i);
-        let voxels: usize = shape.iter().product();
-        if self.lossy {
-            codec::decode_lossy(payload, shape, &self.plan, self.step).map(Block::F32)
-        } else {
-            let width = self.header.datatype.byte_size();
-            codec::decode_lossless(payload, voxels * width, width, shape[0]).map(Block::Bytes)
-        }
-        .map_err(|e| self.chunk_error(i, &e.to_string()))
+        codec::decode_lossy(payload, shape, &self.plan, self.step, scratch)
+            .map_err(|e| self.chunk_error(i, &e.to_string()))
     }
-}
 
-/// A decoded chunk: scaled values (lossy) or little-endian element bytes
-/// (lossless).
-enum Block {
-    F32(Vec<f32>),
-    Bytes(Vec<u8>),
+    /// Decode chunk `i` to little-endian element bytes.
+    fn decode_lossless(&self, payload: &[u8], i: usize) -> Result<Vec<u8>> {
+        let (_, _, shape) = self.grid.chunk(i);
+        let width = self.header.datatype.byte_size();
+        let len = shape.iter().product::<usize>() * width;
+        codec::decode_lossless(payload, len, width, shape[0])
+            .map_err(|e| self.chunk_error(i, &e.to_string()))
+    }
 }
 
 /// Load a `.jvol` file (also available through [`crate::load`]).
